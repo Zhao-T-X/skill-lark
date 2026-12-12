@@ -69,6 +69,67 @@ class ConfigTest(TempRootTestCase):
         self.assertIsNone(mwt.get_config(conn, "nope"))
 
 
+class ValidReqNameTest(unittest.TestCase):
+    def test_accepts_standard_names(self):
+        for name in ("20261212-order-refund", "REQ-001", "fix_1"):
+            self.assertTrue(mwt.valid_req_name(name), name)
+
+    def test_rejects_unsafe_names(self):
+        for name in ("../x", "a/b", ".hidden", "x..y", ""):
+            self.assertFalse(mwt.valid_req_name(name), name)
+
+
+class RenderBranchTest(unittest.TestCase):
+    def test_replaces_placeholder(self):
+        self.assertEqual(mwt.render_branch("feat/{req}", "20261212-x"),
+                         "feat/20261212-x")
+
+    def test_template_without_placeholder_raises(self):
+        with self.assertRaises(ValueError):
+            mwt.render_branch("feat", "20261212-x")
+
+
+class ValidBranchNameTest(unittest.TestCase):
+    def test_accepts_templates_with_placeholder(self):
+        self.assertTrue(mwt.valid_branch_name("feat/{req}"))
+        self.assertTrue(mwt.valid_branch_name("{req}"))
+
+    def test_rejects_templates_without_or_broken(self):
+        self.assertFalse(mwt.valid_branch_name("feat"))
+        self.assertFalse(mwt.valid_branch_name("feat//{req}"))
+
+
+class ProbeDefaultBranchTest(TempRootTestCase):
+    def test_no_remote_uses_current_branch(self):
+        repo = self.tmp / "trunk-repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "trunk", str(repo)], check=True,
+                       capture_output=True)
+        env = os.environ.copy()
+        env.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"})
+        (repo / "f.txt").write_text("x\n")
+        subprocess.run(["git", "-C", str(repo), "add", "f.txt"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "i"], check=True,
+                       capture_output=True, env=env)
+        self.assertEqual(mwt.probe_default_branch(repo), "trunk")
+
+    def test_remote_head_wins(self):
+        origin = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "--bare", str(origin)], check=True,
+                       capture_output=True)
+        repo = make_repo(self.tmp, "api")
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(origin)],
+                       check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "push", "origin", "HEAD:prod"],
+                       check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "symbolic-ref",
+             "refs/remotes/origin/HEAD", "refs/remotes/origin/prod"],
+            check=True, capture_output=True)
+        self.assertEqual(mwt.probe_default_branch(repo), "prod")
+
+
 class MakeRepoTest(TempRootTestCase):
     def test_repo_has_git_dir_and_commit(self):
         repo = make_repo(self.tmp, "api")

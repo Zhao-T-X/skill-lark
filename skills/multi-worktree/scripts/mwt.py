@@ -7,7 +7,9 @@ involved services. See docs/superpowers/specs/2026-12-12-multi-worktree-design.m
 """
 
 import argparse
+import re
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -41,6 +43,51 @@ def open_db(root: Path) -> sqlite3.Connection:
     conn.executescript(SCHEMA)
     conn.commit()
     return conn
+
+
+REQ_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def valid_req_name(name: str) -> bool:
+    """Requirement names become path components: keep them safe and simple."""
+    if not REQ_NAME_RE.match(name):
+        return False
+    return ".." not in name
+
+
+def render_branch(template: str, req: str) -> str:
+    if "{req}" not in template:
+        raise ValueError(f"branch template must contain {{req}}: {template!r}")
+    return template.replace("{req}", req)
+
+
+def valid_branch_name(template: str) -> bool:
+    if "{req}" not in template:
+        return False
+    sample = render_branch(template, "x")
+    try:
+        subprocess.run(["git", "check-ref-format", "--branch", sample],
+                       check=True, capture_output=True)
+    except subprocess.CalledProcessError:
+        return False
+    return True
+
+
+def probe_default_branch(repo: Path) -> str:
+    """origin/HEAD → current branch → 'main'."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo), "symbolic-ref", "refs/remotes/origin/HEAD"],
+            check=True, capture_output=True, text=True).stdout.strip()
+        return out.removeprefix("refs/remotes/origin/").removeprefix("origin/")
+    except subprocess.CalledProcessError:
+        pass
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo), "symbolic-ref", "--short", "HEAD"],
+            check=True, capture_output=True, text=True).stdout.strip()
+    except subprocess.CalledProcessError:
+        return "main"
 
 
 def get_config(conn: sqlite3.Connection, key: str):
