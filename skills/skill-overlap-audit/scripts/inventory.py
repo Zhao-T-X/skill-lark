@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Read-only inventory of local Agent Skills."""
 
+import argparse
+import itertools
+import json
 import os
 import re
+import sys
 from urllib.parse import unquote, urlsplit
 from pathlib import Path
 
 
 MAX_FILE_BYTES = 256 * 1024
 MAX_SKILL_BYTES = 1024 * 1024
+MAX_CANDIDATE_PAIRS = 200
 SKIP_DIRS = {
     ".git",
     "node_modules",
@@ -326,3 +331,101 @@ def build_inventory(roots: list[dict], skills: list[dict]) -> dict:
         "skills": collected,
         "diagnostics": diagnostics,
     }
+
+
+def _candidate_terms(skill: dict) -> set[str]:
+    parts = [skill.get("name", ""), skill.get("description", ""),
+             skill.get("frontmatter", "")]
+    for record in skill.get("files", []):
+        if record.get("relative_path") == "SKILL.md":
+            parts.append(record.get("content", ""))
+    text = "\n".join(parts).casefold()
+    terms = set(re.findall(r"[a-z0-9]+(?:[._+#-][a-z0-9]+)*", text))
+    for phrase in re.findall(r"[\u3400-\u9fff]+", text):
+        if len(phrase) == 1:
+            terms.add(phrase)
+        else:
+            terms.update(phrase[i:i + 2] for i in range(len(phrase) - 1))
+    return terms
+
+
+def candidate_pairs(skills: list[dict], limit: int = 200) -> list[dict]:
+    """Rank lexical candidates; this is not semantic overlap or probability."""
+    ranked = []
+    ordered = sorted(skills, key=lambda skill: (
+        skill.get("name", "").casefold(), skill.get("path", "")))
+    terms = [_candidate_terms(skill) for skill in ordered]
+    for left_index, right_index in itertools.combinations(range(len(ordered)), 2):
+        shared = terms[left_index] & terms[right_index]
+        if not shared:
+            continue
+        union = terms[left_index] | terms[right_index]
+        score = round(len(shared) / len(union), 4) if union else 0.0
+        if score <= 0:
+            continue
+        left, right = ordered[left_index], ordered[right_index]
+        ranked.append({
+            "skill_a": left["path"],
+            "skill_b": right["path"],
+            "lexical_score": score,
+            "signals": sorted(shared)[:12],
+        })
+    ranked.sort(key=lambda pair: (
+        -pair["lexical_score"], pair["skill_a"], pair["skill_b"]))
+    return ranked[:max(0, limit)]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Build a read-only JSON inventory of discoverable Agent Skills.")
+    parser.add_argument("--root", action="append", default=[], metavar="PATH",
+                        help="additional skill root (repeatable)")
+    parser.add_argument("--cwd", type=Path, default=Path.cwd(),
+                        help="project directory to inspect (default: current directory)")
+    parser.add_argument("--home", type=Path, default=Path.home(),
+                        help="user home to inspect (default: current home)")
+    parser.add_argument("--output", type=Path,
+                        help="write JSON here instead of stdout")
+    parser.add_argument("--force", action="store_true",
+                        help="allow replacing an existing --output file")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    roots = discover_roots(args.home, args.cwd, [Path(root) for root in args.root])
+    discovered, discovery_diagnostics = discover_skills(roots)
+    inventory = build_inventory(roots, discovered)
+    inventory["diagnostics"].extend(discovery_diagnostics)
+    inventory["diagnostics"].sort(
+        key=lambda item: (item.get("path", ""), item.get("message", "")))
+
+    all_candidates = candidate_pairs(inventory["skills"], limit=10**9)
+    inventory["candidate_pairs"] = all_candidates[:MAX_CANDIDATE_PAIRS]
+    omitted = len(all_candidates) - len(inventory["candidate_pairs"])
+    if omitted:
+        inventory["diagnostics"].append({
+            "path": "",
+            "message": f"{omitted} candidate pairs omitted by the {MAX_CANDIDATE_PAIRS}-pair limit",
+        })
+
+    payload = json.dumps(inventory, ensure_ascii=False, indent=2) + "\n"
+    if args.output:
+        output = args.output.expanduser().resolve(strict=False)
+        if output.exists() and not args.force:
+            print(f"error: output already exists: {output} (use --force to replace)",
+                  file=sys.stderr)
+            return 1
+        try:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(payload, encoding="utf-8")
+        except OSError as exc:
+            print(f"error: cannot write output {output}: {exc}", file=sys.stderr)
+            return 1
+    else:
+        sys.stdout.write(payload)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,3 +1,6 @@
+import contextlib
+import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -239,6 +242,114 @@ class ContentCollectionTest(unittest.TestCase):
         self.assertEqual(result["skills"][0]["name"], "sample")
         self.assertEqual(result["skills"][0]["description"], "useful skill")
         self.assertEqual(result["diagnostics"], diagnostics)
+
+
+class CandidateAndCliTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.root = self.base / "skills"
+        self.root.mkdir()
+        self.home = self.base / "home"
+        self.cwd = self.base / "cwd"
+        self.home.mkdir()
+        self.cwd.mkdir()
+
+    def make_skill(self, name, description, body=""):
+        skill_dir = self.root / name
+        skill_dir.mkdir()
+        (skill_dir / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {description}\n---\n{body}\n"
+        )
+        return {
+            "name": name,
+            "path": str(skill_dir.resolve()),
+            "description": description,
+            "frontmatter": f"name: {name}\ndescription: {description}",
+            "files": [{
+                "relative_path": "SKILL.md",
+                "kind": "markdown",
+                "content": body,
+                "truncated": False,
+            }],
+            "sources": [{"path": str(self.root), "scope": "explicit"}],
+        }
+
+    def test_candidate_pairs_rank_lexical_signals_not_semantics(self):
+        skills = [
+            self.make_skill("alert-summary", "Summarize service alerts"),
+            self.make_skill("alert-review", "Review service alerts"),
+            self.make_skill("recipe-helper", "Suggest dinner recipes"),
+        ]
+
+        pairs = inventory.candidate_pairs(skills)
+
+        self.assertEqual(
+            {pairs[0]["skill_a"], pairs[0]["skill_b"]},
+            {skills[0]["path"], skills[1]["path"]},
+        )
+        self.assertGreater(pairs[0]["lexical_score"], 0)
+        self.assertIn("alerts", pairs[0]["signals"])
+        self.assertNotIn("overlap_score", pairs[0])
+
+    def test_same_skill_names_at_different_paths_remain_distinct(self):
+        first = self.make_skill("helper", "Manage skill inventory")
+        second_dir = self.base / "other" / "helper"
+        second_dir.mkdir(parents=True)
+        (second_dir / "SKILL.md").write_text("---\nname: helper\n---\n")
+        second = {
+            **first,
+            "path": str(second_dir.resolve()),
+            "description": "Manage skill inventory",
+        }
+
+        pairs = inventory.candidate_pairs([first, second])
+
+        self.assertEqual(len(pairs), 1)
+        self.assertNotEqual(pairs[0]["skill_a"], pairs[0]["skill_b"])
+
+    def test_cli_json_schema_and_pair_omission_diagnostic(self):
+        for i in range(3):
+            self.make_skill(f"skill-{i}", "shared inventory audit")
+        output = io.StringIO()
+        with mock.patch.object(inventory, "MAX_CANDIDATE_PAIRS", 1):
+            with contextlib.redirect_stdout(output):
+                result = inventory.main([
+                    "--root", str(self.root),
+                    "--home", str(self.home),
+                    "--cwd", str(self.cwd),
+                ])
+
+        self.assertEqual(result, 0)
+        parsed = json.loads(output.getvalue())
+        self.assertEqual(
+            set(parsed),
+            {"schema_version", "roots", "skills", "candidate_pairs", "diagnostics"},
+        )
+        self.assertEqual(len(parsed["skills"]), 3)
+        self.assertEqual(len(parsed["candidate_pairs"]), 1)
+        self.assertTrue(any("2 candidate pairs omitted" in d["message"]
+                            for d in parsed["diagnostics"]))
+
+    def test_output_file_refuses_overwrite_unless_force(self):
+        self.make_skill("one", "inventory skills")
+        output_path = self.base / "inventory.json"
+        output_path.write_text("keep")
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            result = inventory.main([
+                "--root", str(self.root), "--home", str(self.home),
+                "--cwd", str(self.cwd), "--output", str(output_path)])
+        self.assertEqual(result, 1)
+        self.assertEqual(output_path.read_text(), "keep")
+
+        result = inventory.main([
+            "--root", str(self.root), "--home", str(self.home),
+            "--cwd", str(self.cwd), "--output", str(output_path), "--force"])
+        self.assertEqual(result, 0)
+        parsed = json.loads(output_path.read_text())
+        self.assertEqual(len(parsed["skills"]), 1)
 
 
 if __name__ == "__main__":
