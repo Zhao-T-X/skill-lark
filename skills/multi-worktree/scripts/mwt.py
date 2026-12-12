@@ -8,6 +8,7 @@ involved services. See docs/superpowers/specs/2026-12-12-multi-worktree-design.m
 
 import argparse
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -390,6 +391,104 @@ def cmd_start(args) -> int:
     return 1 if failures else 0
 
 
+def dirty(worktree: Path) -> bool:
+    out = subprocess.run(
+        ["git", "-C", str(worktree), "status", "--porcelain"],
+        capture_output=True, text=True)
+    return out.returncode == 0 and out.stdout.strip() != ""
+
+
+def untracked_files(worktree: Path) -> list:
+    out = subprocess.run(
+        ["git", "-C", str(worktree), "ls-files", "--others",
+         "--exclude-standard"],
+        check=True, capture_output=True, text=True).stdout
+    return [line for line in out.splitlines() if line.strip()]
+
+
+def cmd_archive(args) -> int:
+    try:
+        root = resolve_root(None)
+    except LookupError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    conn = open_db(root)
+    req_db = conn.execute(
+        "SELECT id, status FROM requests WHERE name=?", (args.req,)).fetchone()
+    if req_db is None:
+        print(f"error: unknown request: {args.req}", file=sys.stderr)
+        conn.close()
+        return 1
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    relations = conn.execute(
+        "SELECT r.service_id, r.branch, r.worktree_path, s.name AS svc_name "
+        "FROM relations r JOIN services s ON s.id = r.service_id "
+        "WHERE r.request_id = ? AND r.removed_at IS NULL",
+        (req_db["id"],)).fetchall()
+    if not relations:
+        print(f"error: request {args.req!r} has no active relations",
+              file=sys.stderr)
+        conn.close()
+        return 1
+    failures = 0
+    for rel in relations:
+        wt = Path(rel["worktree_path"])
+        svc = rel["svc_name"]
+        if not wt.exists():
+            print(f"{svc}\tmissing\tnothing to remove")
+        elif dirty(wt) and not args.force:
+            print(f"error: worktree for {svc!r} has uncommitted changes; "
+                  "use --force to archive anyway", file=sys.stderr)
+            failures += 1
+            continue
+        elif dirty(wt):
+            quarantine = root / args.req / f"untracked-{svc}"
+            for rel_path in untracked_files(wt):
+                src = wt / rel_path
+                dst = quarantine / rel_path
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dst))
+                print(f"quarantined: {svc}\t{rel_path} -> {dst}")
+            try:
+                subprocess.run(
+                    ["git", "-C", str(wt), "worktree", "remove", "--force",
+                     str(wt)],
+                    check=True, capture_output=True, text=True)
+                print(f"{svc}\tarchived\t{wt}")
+            except subprocess.CalledProcessError as e:
+                print(f"error: worktree remove failed for {svc}: "
+                      f"{e.stderr.strip()}", file=sys.stderr)
+                failures += 1
+                continue
+        else:
+            try:
+                subprocess.run(
+                    ["git", "-C", str(wt), "worktree", "remove", str(wt)],
+                    check=True, capture_output=True, text=True)
+                print(f"{svc}\tarchived\t{wt}")
+            except subprocess.CalledProcessError as e:
+                print(f"error: worktree remove failed for {svc}: "
+                      f"{e.stderr.strip()}", file=sys.stderr)
+                failures += 1
+                continue
+        if not wt.exists() and wt.is_dir():
+            shutil.rmtree(wt, ignore_errors=True)
+        conn.execute(
+            "UPDATE relations SET removed_at = ? WHERE request_id = ? "
+            "AND service_id = ?", (now, req_db["id"], rel["service_id"]))
+    if failures:
+        conn.commit()
+        conn.close()
+        return 1
+    conn.execute(
+        "UPDATE requests SET status='archived', archived_at=? WHERE id=?",
+        (now, req_db["id"]))
+    conn.commit()
+    conn.close()
+    print(f"archived: {args.req} (branches kept; restore to re-create worktrees)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mwt", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -414,7 +513,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--services", required=True)
     p.set_defaults(func=cmd_start)
 
-    for name in ("archive", "restore", "status"):
+    p = sub.add_parser("archive")
+    p.add_argument("req")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_archive)
+
+    for name in ("restore", "status"):
         sub.add_parser(name)
     return parser
 
