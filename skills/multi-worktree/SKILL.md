@@ -9,7 +9,19 @@ metadata:
 
 One requirement that touches several repos gets one workspace: a directory holding one git worktree per involved service, all on a uniformly named branch, with every relation recorded in sqlite so the scene can be archived and revived.
 
-All state operations go through the CLI at `scripts/mwt.py` (run it with `python3 <skill-dir>/scripts/mwt.py ...`). Never hand-craft `git worktree` or sqlite commands to work around it; if the CLI errors, surface the message verbatim to the user instead of improvising a fix.
+The rules and steps below are authoritative. The CLI at `scripts/mwt.py` is the preferred convenience executor for stateful operations: use it so the database stays accurate, and never hand-craft sqlite changes. If the CLI errors, surface the message verbatim to the user instead of improvising a fix.
+
+## Before you start
+
+Check the machine before touching any state:
+
+- `git --version` — required.
+- `python3 --version` — required for the state CLI; version 3.9 or newer, standard library only.
+
+If `python3` is missing or older than 3.9, tell the user and offer two choices:
+
+1. Install Python 3.9+ (recommended) and use the full workflow.
+2. Use the manual fallback in the last section, accepting that worktrees will not be recorded in the database and `status` / `archive` / `restore` cannot track them.
 
 ## Scope vs. other worktree skills
 
@@ -64,3 +76,11 @@ Each service gets a branch (template rendered with the request name, created fro
 - The sqlite database (`<workspace-root>/.multi-worktree.db`) is the only source of truth. Do not edit it directly.
 - Never delete a requirement directory, a worktree, or a branch outside the CLI.
 - Surface every CLI error to the user; let them decide on `--force` and conflict resolution.
+
+## Manual fallback (only when the user accepts untracked state)
+
+Use this only when Python 3.9+ is unavailable and the user explicitly accepts that the database will not know about the work:
+
+- **Create:** `git -C <repo> worktree add -b <branch> <workspace-root>/<req>/<service> <default-branch>`
+- **Remove:** move untracked files out first, then `git -C <repo> worktree remove <worktree>` (add `--force` only after the user confirms).
+- **Never** write to the database by hand. `status`, `archive`, and `restore` will not see manually created worktrees; recommend installing Python 3.9+ to regain tracking.

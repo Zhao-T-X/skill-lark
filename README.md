@@ -77,6 +77,7 @@ cp -r skill-lark/skills/multi-worktree .claude/skills/
 说明：
 
 - 需要 Python 3.9+ 和 `git`，无第三方依赖。
+- 没有 Python 3.9+ 时只能按 SKILL.md 的手工步骤创建/移除 worktree；状态不会入库，`status`、`archive`、`restore` 不可用。
 - 工作区根目录记录在 `git config --global multi-worktree.root`，其余状态存在工作区下的 `.multi-worktree.db`。
 - 归档只清理登记过的 worktree，保留需求目录和用户文件；分支保留。
 
