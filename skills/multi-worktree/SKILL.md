@@ -9,18 +9,18 @@ metadata:
 
 One requirement that touches several repos gets one workspace: a directory holding one git worktree per involved service, all on a uniformly named branch, with every relation recorded in sqlite so the scene can be archived and revived.
 
-The rules and steps below are authoritative. The CLI at `scripts/mwt.py` is the preferred convenience executor for stateful operations: use it so the database stays accurate, and never hand-craft sqlite changes. If the CLI errors, surface the message verbatim to the user instead of improvising a fix.
+The rules and steps below are authoritative. The CLI at `scripts/mwt.sh` is the preferred convenience executor for stateful operations: use it so the database stays accurate, and never hand-craft sqlite changes. It needs only `git`, `sqlite3`, and a POSIX shell — no Python. If the CLI errors, surface the message verbatim to the user instead of improvising a fix.
 
 ## Before you start
 
 Check the machine before touching any state:
 
 - `git --version` — required.
-- `python3 --version` — required for the state CLI; version 3.9 or newer, standard library only.
+- `sqlite3 --version` — required for the state CLI.
 
-If `python3` is missing or older than 3.9, tell the user and offer two choices:
+No Python is needed. If `sqlite3` is missing, tell the user and offer two choices:
 
-1. Install Python 3.9+ (recommended) and use the full workflow.
+1. Install `sqlite3` (recommended) and use the full workflow.
 2. Use the manual fallback in the last section, accepting that worktrees will not be recorded in the database and `status` / `archive` / `restore` cannot track them.
 
 ## Scope vs. other worktree skills
@@ -38,26 +38,26 @@ Run `git config --global multi-worktree.root`.
   3. **Branch template** — the user's naming habit with `{req}` as the placeholder for the requirement directory name (e.g. `feat/{req}`, `feature/{req}`, or bare `{req}`).
 
 ```bash
-python3 scripts/mwt.py init --workspace-root <dir> \
+sh scripts/mwt.sh init --workspace-root <dir> \
   --code-root <dir> [--code-root <dir> ...] --branch-template 'feat/{req}'
 ```
 
 If init refuses with a duplicate service name, tell the user and register the colliding repos manually with unique names, then re-run init without those code roots:
 
 ```bash
-python3 scripts/mwt.py register --name <unique-name> --path <repo-path>
+sh scripts/mwt.sh register --name <unique-name> --path <repo-path>
 ```
 
 If it refuses because the config points at another populated database, the user decides: re-point with `--force` (old database is kept but abandoned) or keep the current root.
 
 ## Step 2 — New requirement flow
 
-1. **Pick services.** Run `python3 scripts/mwt.py list` and present the registered services; the user names the ones this requirement touches. If a needed service is missing, ask for its repo path and `register` it, then continue.
+1. **Pick services.** Run `sh scripts/mwt.sh list` and present the registered services; the user names the ones this requirement touches. If a needed service is missing, ask for its repo path and `register` it, then continue.
 2. **Name the request.** Use the user's ID if they provide one; otherwise propose `YYYYMMDD-<english-brief>` (e.g. `20261212-order-refund`). Names must be English/digits with no path separators — the CLI rejects anything else.
 3. **Create the scene.**
 
 ```bash
-python3 scripts/mwt.py start <req> --services a,b,c
+sh scripts/mwt.sh start <req> --services a,b,c
 ```
 
 Each service gets a branch (template rendered with the request name, created from that repo's current default branch) and a worktree at `<workspace-root>/<req>/<service>/`. The command prints one line per service plus `request dir: <path>` — report those paths so the user can open them in the editor.
@@ -66,10 +66,10 @@ Each service gets a branch (template rendered with the request name, created fro
 
 ## Step 3 — Housekeeping
 
-- **Check state:** `python3 scripts/mwt.py status [req]` — per-service branch, worktree path, present/removed, and a dirty flag. Run it before archiving so the user can commit first.
-- **Archive:** `python3 scripts/mwt.py archive <req>` — removes each worktree, keeps the requirement directory and every user file in it, keeps all branches, marks the request archived in the database.
+- **Check state:** `sh scripts/mwt.sh status [req]` — per-service branch, worktree path, present/removed, and a dirty flag. Run it before archiving so the user can commit first.
+- **Archive:** `sh scripts/mwt.sh archive <req>` — removes each worktree, keeps the requirement directory and every user file in it, keeps all branches, marks the request archived in the database.
   - A dirty worktree refuses to archive without `--force`. With `--force`, untracked files are first moved to `<req>/untracked-<service>/` — nothing the user wrote is ever deleted.
-- **Revive:** `python3 scripts/mwt.py restore <req>` — re-creates the worktrees at their recorded paths on the recorded branches and sets the request back to active. Existing content at a target path is never clobbered.
+- **Revive:** `sh scripts/mwt.sh restore <req>` — re-creates the worktrees at their recorded paths on the recorded branches and sets the request back to active. Existing content at a target path is never clobbered.
 
 ## Hard rules
 
@@ -77,10 +77,10 @@ Each service gets a branch (template rendered with the request name, created fro
 - Never delete a requirement directory, a worktree, or a branch outside the CLI.
 - Surface every CLI error to the user; let them decide on `--force` and conflict resolution.
 
-## Manual fallback (only when the user accepts untracked state)
+## Manual fallback (only when `sqlite3` is unavailable)
 
-Use this only when Python 3.9+ is unavailable and the user explicitly accepts that the database will not know about the work:
+Use this only when `sqlite3` is unavailable and the user explicitly accepts that the database will not know about the work:
 
 - **Create:** `git -C <repo> worktree add -b <branch> <workspace-root>/<req>/<service> <default-branch>`
 - **Remove:** move untracked files out first, then `git -C <repo> worktree remove <worktree>` (add `--force` only after the user confirms).
-- **Never** write to the database by hand. `status`, `archive`, and `restore` will not see manually created worktrees; recommend installing Python 3.9+ to regain tracking.
+- **Never** write to the database by hand. `status`, `archive`, and `restore` will not see manually created worktrees; recommend installing `sqlite3` to regain tracking.

@@ -76,8 +76,8 @@ cp -r skill-lark/skills/multi-worktree .claude/skills/
 
 说明：
 
-- 需要 Python 3.9+ 和 `git`，无第三方依赖。
-- 没有 Python 3.9+ 时只能按 SKILL.md 的手工步骤创建/移除 worktree；状态不会入库，`status`、`archive`、`restore` 不可用。
+- 运行时只需要 `git`、`sqlite3` 和 POSIX shell，不需要 Python。
+- 没有 `sqlite3` 时只能按 SKILL.md 的手工步骤创建/移除 worktree；状态不会入库，`status`、`archive`、`restore` 不可用。
 - 工作区根目录记录在 `git config --global multi-worktree.root`，其余状态存在工作区下的 `.multi-worktree.db`。
 - 归档只清理登记过的 worktree，保留需求目录和用户文件；分支保留。
 
@@ -117,7 +117,7 @@ skill-lark/
 │   ├── multi-worktree/
 │   │   ├── SKILL.md              # 初始化、建需求、归档/恢复流程
 │   │   ├── scripts/
-│   │   │   ├── mwt.py            # 状态与 git 操作 CLI（sqlite 唯一事实来源）
+│   │   │   ├── mwt.sh            # 状态与 git 操作 CLI（sqlite 唯一事实来源）
 │   │   │   └── test_mwt.py       # 集成测试（stdlib unittest）
 │   │   └── agents/openai.yaml
 │   └── skill-overlap-audit/
@@ -128,7 +128,7 @@ skill-lark/
 
 ## 开发与测试
 
-运行 multi-worktree 的测试：
+运行 multi-worktree 的测试（测试脚本使用 Python，仅开发时需要）：
 
 ```bash
 python3 -m unittest discover -s skills/multi-worktree/scripts -p "test_*.py" -v
@@ -138,5 +138,5 @@ python3 -m unittest discover -s skills/multi-worktree/scripts -p "test_*.py" -v
 
 - 每个 Skill 一个目录，主文档为 `SKILL.md`，frontmatter 至少包含 `name` 和 `description`；`description` 以 `Use when...` 开头，只写触发条件，不概括流程。
 - 需要 Codex UI 元数据时，添加 `agents/openai.yaml`。
-- 有脚本的 Skill 只依赖 Python 标准库，并附带可重复运行的测试。
+- 有脚本的 Skill 优先使用系统自带工具（`git`、`sqlite3`、POSIX shell），避免引入运行时依赖；测试可以使用 Python。
 - 较大的设计决策写在 `docs/superpowers/specs/`，实现计划写在 `docs/superpowers/plans/`。

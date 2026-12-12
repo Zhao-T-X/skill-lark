@@ -1,642 +1,417 @@
-"""Integration tests for the multi-worktree CLI (mwt.py)."""
+"""Black-box tests for the POSIX shell multi-worktree CLI.
+
+Python is used only as a test harness; the shipped skill needs git + sqlite3.
+"""
 
 import os
 import shutil
+import sqlite3
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-import mwt
+MWT = Path(__file__).resolve().parent / "mwt.sh"
 
 
-def make_repo(parent: Path, name: str) -> Path:
-    """Create a real git repo with one commit under parent/name."""
-    repo = parent / name
-    repo.mkdir(parents=True)
-    env = os.environ.copy()
-    env["GIT_AUTHOR_NAME"] = "t"
-    env["GIT_AUTHOR_EMAIL"] = "t@example.com"
-    env["GIT_COMMITTER_NAME"] = "t"
-    env["GIT_COMMITTER_EMAIL"] = "t@example.com"
-    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
-    (repo / "README.md").write_text("x\n")
-    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True,
-                   capture_output=True)
-    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True,
-                   capture_output=True, env=env)
-    return repo
-
-
-class TempRootTestCase(unittest.TestCase):
-    """Base: a temp dir per test, cleaned up."""
-
-    def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="mwt-test-"))
-        self.addCleanup(lambda: subprocess.run(
-            ["chmod", "-R", "u+w", str(self.tmp)], capture_output=True))
-        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, True))
-
-
-class OpenDbTest(TempRootTestCase):
-    def test_creates_all_four_tables(self):
-        conn = mwt.open_db(self.tmp)
-        names = {r[0] for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")}
-        self.assertEqual(names, {"services", "requests", "relations", "config"})
-
-    def test_idempotent_when_called_twice(self):
-        mwt.open_db(self.tmp).close()
-        conn = mwt.open_db(self.tmp)  # must not raise
-        names = {r[0] for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")}
-        self.assertEqual(names, {"services", "requests", "relations", "config"})
-
-    def test_db_file_location(self):
-        conn = mwt.open_db(self.tmp)
-        self.assertTrue(mwt.db_path(self.tmp).exists())
-        self.assertEqual(mwt.db_path(self.tmp), self.tmp / mwt.DB_NAME)
-        conn.close()
-
-
-class ConfigTest(TempRootTestCase):
-    def test_round_trip(self):
-        conn = mwt.open_db(self.tmp)
-        mwt.set_config(conn, "branch_template", "feat/{req}")
-        self.assertEqual(mwt.get_config(conn, "branch_template"), "feat/{req}")
-
-    def test_missing_key_returns_none(self):
-        conn = mwt.open_db(self.tmp)
-        self.assertIsNone(mwt.get_config(conn, "nope"))
-
-
-class ValidReqNameTest(unittest.TestCase):
-    def test_accepts_standard_names(self):
-        for name in ("20261212-order-refund", "REQ-001", "fix_1"):
-            self.assertTrue(mwt.valid_req_name(name), name)
-
-    def test_rejects_unsafe_names(self):
-        for name in ("../x", "a/b", ".hidden", "x..y", ""):
-            self.assertFalse(mwt.valid_req_name(name), name)
-
-
-class RenderBranchTest(unittest.TestCase):
-    def test_replaces_placeholder(self):
-        self.assertEqual(mwt.render_branch("feat/{req}", "20261212-x"),
-                         "feat/20261212-x")
-
-    def test_template_without_placeholder_raises(self):
-        with self.assertRaises(ValueError):
-            mwt.render_branch("feat", "20261212-x")
-
-
-class ValidBranchNameTest(unittest.TestCase):
-    def test_accepts_templates_with_placeholder(self):
-        self.assertTrue(mwt.valid_branch_name("feat/{req}"))
-        self.assertTrue(mwt.valid_branch_name("{req}"))
-
-    def test_rejects_templates_without_or_broken(self):
-        self.assertFalse(mwt.valid_branch_name("feat"))
-        self.assertFalse(mwt.valid_branch_name("feat//{req}"))
-
-
-class ProbeDefaultBranchTest(TempRootTestCase):
-    def test_no_remote_uses_current_branch(self):
-        repo = self.tmp / "trunk-repo"
-        repo.mkdir()
-        subprocess.run(["git", "init", "-b", "trunk", str(repo)], check=True,
-                       capture_output=True)
-        env = os.environ.copy()
-        env.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
-                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"})
-        (repo / "f.txt").write_text("x\n")
-        subprocess.run(["git", "-C", str(repo), "add", "f.txt"], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(repo), "commit", "-m", "i"], check=True,
-                       capture_output=True, env=env)
-        self.assertEqual(mwt.probe_default_branch(repo), "trunk")
-
-    def test_remote_head_wins(self):
-        origin = self.tmp / "origin.git"
-        subprocess.run(["git", "init", "--bare", str(origin)], check=True,
-                       capture_output=True)
-        repo = make_repo(self.tmp, "api")
-        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(origin)],
-                       check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(repo), "push", "origin", "HEAD:prod"],
-                       check=True, capture_output=True)
-        subprocess.run(
-            ["git", "-C", str(repo), "symbolic-ref",
-             "refs/remotes/origin/HEAD", "refs/remotes/origin/prod"],
-            check=True, capture_output=True)
-        self.assertEqual(mwt.probe_default_branch(repo), "prod")
-
-
-class ScanCodeRootTest(TempRootTestCase):
-    def test_finds_repos_no_descend(self):
-        a = make_repo(self.tmp, "a")
-        (self.tmp / "b").mkdir()
-        c = make_repo(self.tmp / "b", "c")
-        make_repo(a, "vendor")            # inside repo a: must be skipped
-        (self.tmp / "d" / "node_modules").mkdir(parents=True)
-        make_repo(self.tmp / "d" / "node_modules", "e")  # skipped
-        self.assertEqual(mwt.scan_code_root(self.tmp), [a, c])
-
-
-MWT = Path(__file__).parent / "mwt.py"
-
-
-def run_mwt(argv, cfg: str):
-    """Run the CLI as a subprocess with an isolated global git config."""
-    env = os.environ.copy()
-    env["GIT_CONFIG_GLOBAL"] = cfg
-    env["GIT_AUTHOR_NAME"] = "t"
-    env["GIT_AUTHOR_EMAIL"] = "t@example.com"
-    env["GIT_COMMITTER_NAME"] = "t"
-    env["GIT_COMMITTER_EMAIL"] = "t@example.com"
-    return subprocess.run(
-        [sys.executable, str(MWT)] + [str(a) for a in argv],
-        capture_output=True, text=True, env=env)
-
-
-def git_global_config(key: str, cfg: str):
-    env = os.environ.copy()
-    env["GIT_CONFIG_GLOBAL"] = cfg
-    r = subprocess.run(["git", "config", "--global", "--get", key],
-                       capture_output=True, text=True, env=env)
-    return r.stdout.strip() if r.returncode == 0 else None
-
-
-class InitTest(TempRootTestCase):
+class Base(unittest.TestCase):
     def setUp(self):
-        super().setUp()
-        self.cfg = tempfile.mkstemp(prefix="mwt-gitconfig-")[1]
+        self.tmp = Path(tempfile.mkdtemp(prefix="mwt-test-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.cfg = str(self.tmp / "gitconfig")
         self.ws = self.tmp / "ws"
-        self.api = make_repo(self.tmp, "api")
-        self.r2 = self.tmp / "r2"
-        self.r2.mkdir()
-        self.web = make_repo(self.r2, "web")
+        self.code = self.tmp / "code"
 
-    def run_mwt(self, argv):
-        return run_mwt(argv, cfg=self.cfg)
+    def env(self):
+        env = os.environ.copy()
+        env["GIT_CONFIG_GLOBAL"] = self.cfg
+        env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
+        return env
 
-    def init_args(self, ws=None):
-        return ["init", "--workspace-root", ws or self.ws,
-                "--code-root", self.tmp, "--code-root", self.r2,
-                "--branch-template", "feat/{req}"]
+    def run_mwt(self, *args, check=False):
+        r = subprocess.run(["sh", str(MWT), *map(str, args)],
+                           capture_output=True, text=True, env=self.env())
+        if check:
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r
+
+    def make_repo(self, parent, name, branch="main"):
+        repo = Path(parent) / name
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "-b", branch, str(repo)],
+                       check=True, env=self.env())
+        (repo / "README.md").write_text("x\n")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=self.env())
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"],
+                       check=True, env=self.env())
+        return repo
+
+    def init(self, ws=None, code=None, template="feat/{req}", extra=(), check=False):
+        ws = ws or self.ws
+        code = code or self.code
+        return self.run_mwt("init", "--workspace-root", ws,
+                            "--code-root", code,
+                            "--branch-template", template, *extra,
+                            check=check)
+
+    def setup_ws(self, repos=("api", "web")):
+        for name in repos:
+            self.make_repo(self.code, name)
+        self.init(check=True)
+
+    def db(self):
+        return sqlite3.connect(self.ws / ".multi-worktree.db")
+
+    def rows(self, sql, params=()):
+        conn = self.db()
+        try:
+            return conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()
 
 
-class InitHappyPathTest(InitTest):
-    def test_registers_services_and_writes_config(self):
-        r = self.run_mwt(self.init_args())
-        self.assertEqual(r.returncode, 0, r.stderr)
-        conn = mwt.open_db(self.ws)
-        svc = dict((n, p) for n, p in conn.execute("SELECT name, path FROM services"))
-        self.assertEqual(svc, {"api": str(self.api), "web": str(self.web)})
-        for name, repo in (("api", self.api), ("web", self.web)):
-            expected = subprocess.run(
-                ["git", "-C", str(repo), "symbolic-ref", "--short", "HEAD"],
-                capture_output=True, text=True).stdout.strip()
-            row = conn.execute(
-                "SELECT default_branch FROM services WHERE name=?", (name,)).fetchone()
-            self.assertEqual(row[0], expected)
-        cfg = conn.execute(
-            "SELECT value FROM config WHERE key='branch_template'").fetchone()
-        self.assertEqual(cfg[0], "feat/{req}")
-        conn.close()
-        self.assertEqual(git_global_config(mwt.GIT_CONFIG_KEY, self.cfg), str(self.ws))
+class InitTest(Base):
+    def test_registers_services_and_template(self):
+        self.setup_ws()
+        self.assertEqual(self.rows("SELECT name, default_branch FROM services ORDER BY name"),
+                         [("api", "main"), ("web", "main")])
+        self.assertEqual(self.rows("SELECT value FROM config WHERE key='branch_template'"),
+                         [("feat/{req}",)])
 
-    def test_template_without_placeholder_fails(self):
-        ws = self.tmp / "ws2"
-        r = self.run_mwt(["init", "--workspace-root", ws,
-                          "--code-root", self.tmp,
-                          "--branch-template", "feat"])
+    def test_rerun_is_idempotent(self):
+        self.setup_ws()
+        self.init(check=True)
+        self.assertEqual(self.rows("SELECT count(*) FROM services"), [(2,)])
+
+    def test_invalid_template_fails_before_writing_state(self):
+        self.make_repo(self.code, "api")
+        r = self.init(template="feat")
         self.assertNotEqual(r.returncode, 0)
-        self.assertFalse(mwt.db_path(ws).exists())
+        self.assertFalse((self.ws / ".multi-worktree.db").exists())
+        cfg = subprocess.run(["git", "config", "--global", "--get",
+                              "multi-worktree.root"], capture_output=True,
+                             text=True, env=self.env())
+        self.assertNotEqual(cfg.returncode, 0)
 
-    def test_rerun_does_not_duplicate(self):
-        self.run_mwt(self.init_args())
-        r = self.run_mwt(self.init_args())
-        self.assertEqual(r.returncode, 0, r.stderr)
-        conn = mwt.open_db(self.ws)
-        count = conn.execute("SELECT count(*) FROM services").fetchone()[0]
-        self.assertEqual(count, 2)
-
-    def test_existing_populated_db_elsewhere_refused(self):
-        self.run_mwt(self.init_args())
-        ws2 = self.tmp / "ws-other"
-        r = self.run_mwt(["init", "--workspace-root", ws2,
-                          "--code-root", self.tmp,
-                          "--branch-template", "feat/{req}"])
-        self.assertNotEqual(r.returncode, 0, r.stderr)
-        r = self.run_mwt(["init", "--workspace-root", ws2,
-                          "--code-root", self.tmp,
-                          "--branch-template", "feat/{req}", "--force"])
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(git_global_config(mwt.GIT_CONFIG_KEY, self.cfg), str(ws2))
-
-    def test_name_collision_refused(self):
-        make_repo(self.r2, "api")  # second repo named api under r2
-        r = self.run_mwt(self.init_args())
+    def test_ghost_code_root_fails(self):
+        r = self.init(code=self.tmp / "ghost")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn(str(self.api), r.stderr)
-        self.assertIn(str(self.r2 / "api"), r.stderr)
-        self.assertFalse(mwt.db_path(self.ws).exists())
-
-    def test_nonexistent_code_root_refused_before_config(self):
-        ghost = self.tmp / "ghost-root"
-        r = self.run_mwt(["init", "--workspace-root", self.ws,
-                          "--code-root", ghost,
-                          "--branch-template", "feat/{req}"])
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn(str(ghost), r.stderr)
-        self.assertIsNone(git_global_config(mwt.GIT_CONFIG_KEY, self.cfg))
-        self.assertFalse(mwt.db_path(self.ws).exists())
+        self.assertIn("not an existing directory", r.stderr)
 
     def test_zero_repos_warns(self):
-        empty = self.tmp / "empty-root"
+        empty = self.tmp / "empty"
         empty.mkdir()
-        r = self.run_mwt(["init", "--workspace-root", self.ws,
-                          "--code-root", empty,
-                          "--branch-template", "feat/{req}"])
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("no git repos", r.stderr)
+        r = self.init(code=empty)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("no git repos found", r.stderr)
 
-
-class RegisterListTest(InitTest):
-    def test_register_round_trips(self):
-        self.run_mwt(self.init_args())
-        extra = make_repo(self.tmp / "r2", "billing")
-        r = self.run_mwt(["register", "--name", "billing", "--path", extra])
-        self.assertEqual(r.returncode, 0, r.stderr)
-        conn = mwt.open_db(self.ws)
-        row = conn.execute(
-            "SELECT path, default_branch FROM services WHERE name='billing'"
-        ).fetchone()
-        self.assertEqual(row[0], str(extra))
-
-    def test_register_bad_path_fails(self):
-        self.run_mwt(self.init_args())
-        r = self.run_mwt(["register", "--name", "nope", "--path", self.tmp / "ghost"])
+    def test_collision_lists_both_paths(self):
+        a = self.tmp / "one"
+        b = self.tmp / "two"
+        a.mkdir(); b.mkdir()
+        first = self.make_repo(a, "api")
+        second = self.make_repo(b, "api")
+        r = self.run_mwt("init", "--workspace-root", self.ws,
+                         "--code-root", a, "--code-root", b,
+                         "--branch-template", "feat/{req}")
         self.assertNotEqual(r.returncode, 0)
-        self.assertFalse(
-            mwt.open_db(self.ws).execute(
-                "SELECT 1 FROM services WHERE name='nope'").fetchone())
+        self.assertIn(str(first), r.stderr)
+        self.assertIn(str(second), r.stderr)
 
-    def test_register_duplicate_path_refused(self):
-        self.run_mwt(self.init_args())
-        r = self.run_mwt(["register", "--name", "other", "--path", self.api])
+    def test_invalid_name_can_be_registered_manually(self):
+        cn = self.tmp / "cn"
+        repo = self.make_repo(cn, "订单服务")
+        r = self.init(code=cn)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("api", r.stderr)  # already registered as api
-        self.assertFalse(
-            mwt.open_db(self.ws).execute(
-                "SELECT 1 FROM services WHERE name='other'").fetchone())
-
-    def test_register_rejects_unsafe_name(self):
-        self.run_mwt(self.init_args())
-        other = make_repo(self.tmp / "r2", "other")
-        for name in ("a/b", "../escape"):
-            r = self.run_mwt(["register", "--name", name, "--path", other])
-            self.assertNotEqual(r.returncode, 0, name)
-        self.assertFalse(
-            mwt.open_db(self.ws).execute(
-                "SELECT 1 FROM services WHERE name='escape'").fetchone())
-
-    def test_list_uninitialized_clean_error(self):
-        r = run_mwt(["list"], cfg=self.cfg)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("init", r.stderr)
-        self.assertNotIn("Traceback", r.stderr + r.stdout)
-
-    def test_register_duplicate_name_fails(self):
-        self.run_mwt(self.init_args())
-        other = make_repo(self.tmp / "r2", "other-api")
-        r = self.run_mwt(["register", "--name", "api", "--path", other])
-        self.assertNotEqual(r.returncode, 0)
-
-    def test_list_shows_yes_and_missing(self):
-        self.run_mwt(self.init_args())
-        r = self.run_mwt(["list"])
+        self.assertIn("invalid service name", r.stderr)
+        r = self.run_mwt("register", "--name", "orders", "--path", repo)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"api\t{self.api}", r.stdout)
+        self.assertEqual(self.rows("SELECT name FROM services"), [("orders",)])
+
+    def test_existing_populated_db_refused_without_force(self):
+        self.setup_ws()
+        other = self.tmp / "other-ws"
+        r = self.init(ws=other)
+        self.assertNotEqual(r.returncode, 0)
+        r = self.init(ws=other, extra=("--force",))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
+class RegisterListTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.setup_ws()
+
+    def test_register_and_list(self):
+        extra = self.make_repo(self.code, "billing")
+        self.assertEqual(self.run_mwt("register", "--name", "billing",
+                                      "--path", extra).returncode, 0)
+        r = self.run_mwt("list")
+        self.assertIn(f"billing\t{extra}", r.stdout)
         self.assertIn("yes", r.stdout)
-        shutil.rmtree(self.api)
-        r = self.run_mwt(["list"])
-        self.assertIn("missing", r.stdout)
+
+    def test_duplicate_path_refused(self):
+        r = self.run_mwt("register", "--name", "other", "--path", self.code / "api")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("already registered as api", r.stderr)
+
+    def test_unsafe_name_refused(self):
+        r = self.run_mwt("register", "--name", "../escape", "--path", self.code / "api")
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_bad_path_refused(self):
+        r = self.run_mwt("register", "--name", "x", "--path", self.tmp / "ghost")
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_list_missing_repo(self):
+        shutil.rmtree(self.code / "api")
+        self.assertIn("missing", self.run_mwt("list").stdout)
+
+    def test_list_uninitialized_is_clean(self):
+        other = self.tmp / "x"
+        self.run_mwt("init", "--workspace-root", other,
+                     "--code-root", self.code,
+                     "--branch-template", "feat/{req}", "--force", check=True)
+        (other / ".multi-worktree.db").unlink()
+        r = self.run_mwt("list")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not initialized", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
 
 
-class StartTest(InitTest):
+class StartTest(Base):
     REQ = "20261212-order-refund"
 
-    def start(self, req=None, services="api,web"):
-        args = ["start", req or self.REQ, "--services", services]
-        return self.run_mwt(args)
+    def setUp(self):
+        super().setUp()
+        self.setup_ws()
 
-    def assert_is_worktree(self, path):
-        out = subprocess.run(
-            ["git", "-C", str(path), "rev-parse", "--is-inside-work-tree"],
-            capture_output=True, text=True)
-        self.assertEqual(out.stdout.strip(), "true", path)
+    def start(self, req=None, services="api,web", check=False):
+        return self.run_mwt("start", req or self.REQ, "--services", services,
+                            check=check)
 
-    def test_start_creates_worktrees_branches_and_rows(self):
-        self.run_mwt(self.init_args())
-        r = self.start()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        wt_api = self.ws / self.REQ / "api"
-        wt_web = self.ws / self.REQ / "web"
-        self.assertTrue(wt_api.is_dir())
-        self.assertTrue(wt_web.is_dir())
-        self.assert_is_worktree(wt_api)
-        self.assert_is_worktree(wt_web)
-        for repo in (self.api, self.web):
-            out = subprocess.run(
-                ["git", "-C", str(repo), "rev-parse", "--verify",
-                 f"feat/{self.REQ}"], capture_output=True, text=True)
-            self.assertEqual(out.returncode, 0, out.stderr)
-        conn = mwt.open_db(self.ws)
-        req_row = conn.execute(
-            "SELECT status FROM requests WHERE name=?", (self.REQ,)).fetchone()
-        self.assertEqual(req_row[0], "active")
-        rows = conn.execute(
-            "SELECT s.name, r.branch, r.worktree_path FROM relations r "
-            "JOIN services s ON s.id = r.service_id").fetchall()
-        self.assertEqual(
-            sorted(tuple(r) for r in rows),
-            sorted([("api", f"feat/{self.REQ}", str(wt_api)),
-                    ("web", f"feat/{self.REQ}", str(wt_web))]))
-        conn.close()
-        self.assertIn("api", r.stdout)
-        self.assertIn("web", r.stdout)
-        self.assertIn(f"request dir: {self.ws / self.REQ}", r.stdout)
+    def test_creates_worktrees_branches_and_rows(self):
+        r = self.start(check=True)
+        api = self.ws / self.REQ / "api"
+        web = self.ws / self.REQ / "web"
+        self.assertTrue((api / ".git").exists())
+        self.assertTrue((web / ".git").exists())
+        for repo in (self.code / "api", self.code / "web"):
+            out = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify",
+                                  f"feat/{self.REQ}"], capture_output=True)
+            self.assertEqual(out.returncode, 0)
+        self.assertEqual(self.rows("SELECT status FROM requests"), [("active",)])
+        self.assertEqual(self.rows("SELECT count(*) FROM relations"), [(2,)])
+        self.assertIn(f"request dir: {self.ws.resolve() / self.REQ}", r.stdout)
 
-    def test_start_rejects_unsafe_name_before_fs_touch(self):
-        self.run_mwt(self.init_args())
-        self.assertEqual(self.start(req="safe-one").returncode, 0)
+    def test_rerun_reuses_worktrees(self):
+        self.start(check=True)
+        before = subprocess.run(["git", "-C", str(self.code / "api"),
+                                 "worktree", "list"], capture_output=True, text=True).stdout
+        self.start(check=True)
+        after = subprocess.run(["git", "-C", str(self.code / "api"),
+                                "worktree", "list"], capture_output=True, text=True).stdout
+        self.assertEqual(before, after)
+        self.assertEqual(self.rows("SELECT count(*) FROM relations"), [(2,)])
+
+    def test_unsafe_name_refused(self):
         r = self.start(req="../evil")
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse((self.tmp / "evil").exists())
-        conn = mwt.open_db(self.ws)
-        self.assertIsNone(conn.execute(
-            "SELECT 1 FROM requests WHERE name='../evil'").fetchone())
-        conn.close()
 
-    def test_start_unknown_service_lists_known(self):
-        self.run_mwt(self.init_args())
+    def test_unknown_service_lists_known(self):
         r = self.start(services="api,nope")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("api", r.stderr)
         self.assertIn("web", r.stderr)
 
-
-class StartResumeConflictTest(StartTest):
-    def test_a_rerun_is_idempotent(self):
-        self.run_mwt(self.init_args())
-        first = self.start()
-        self.assertEqual(first.returncode, 0, first.stderr)
-        before = subprocess.run(
-            ["git", "-C", str(self.api), "worktree", "list"],
-            capture_output=True, text=True).stdout
-        second = self.start()
-        self.assertEqual(second.returncode, 0, second.stderr)
-        after = subprocess.run(
-            ["git", "-C", str(self.api), "worktree", "list"],
-            capture_output=True, text=True).stdout
-        self.assertEqual(before, after)
-        conn = mwt.open_db(self.ws)
-        self.assertEqual(conn.execute(
-            "SELECT count(*) FROM relations").fetchone()[0], 2)
-
-    def test_b_partial_failure_resume(self):
-        self.run_mwt(self.init_args())
-        self.web.rename(self.tmp / "web-hidden")  # break repo b
-        first = self.start()
-        self.assertNotEqual(first.returncode, 0)
-        (self.tmp / "web-hidden").rename(self.web)  # fix repo b
-        second = self.start()
-        self.assertEqual(second.returncode, 0, second.stderr)
-        self.assert_is_worktree(self.ws / self.REQ / "web")
-        conn = mwt.open_db(self.ws)
-        self.assertEqual(conn.execute(
-            "SELECT count(*) FROM relations").fetchone()[0], 2)
-
-    def test_c_unowned_branch_refused(self):
-        self.run_mwt(self.init_args())
-        env = subprocess.run(["git", "-C", str(self.api), "branch",
-                              f"feat/{self.REQ}"], capture_output=True)
-        self.assertEqual(env.returncode, 0, env.stderr)
+    def test_unowned_branch_refused(self):
+        subprocess.run(["git", "-C", str(self.code / "api"), "branch",
+                        f"feat/{self.REQ}"], check=True)
         r = self.start()
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(f"feat/{self.REQ}", r.stderr)
-        self.assertIn(str(self.api), r.stderr)
-        conn = mwt.open_db(self.ws)
-        self.assertIsNone(conn.execute(
-            "SELECT 1 FROM relations r JOIN services s ON s.id=r.service_id "
-            "WHERE s.name='api'").fetchone())
-        conn.close()
+        self.assertEqual(self.rows(
+            "SELECT count(*) FROM relations r JOIN services s ON s.id=r.service_id "
+            "WHERE s.name='api'"), [(0,)])
 
-    def test_d_occupied_path_refused_and_untouched(self):
-        self.run_mwt(self.init_args())
+    def test_occupied_path_refused(self):
         occupied = self.ws / self.REQ / "api"
         occupied.mkdir(parents=True)
-        user_file = occupied / "user-file.txt"
-        user_file.write_text("keep me\n")
+        keep = occupied / "user.txt"
+        keep.write_text("keep\n")
         r = self.start()
         self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(user_file.read_text(), "keep me\n")
+        self.assertEqual(keep.read_text(), "keep\n")
 
-    def test_e_archived_request_rejected(self):
-        self.run_mwt(self.init_args())
-        self.assertEqual(self.start().returncode, 0)
-        conn = mwt.open_db(self.ws)
-        conn.execute(
-            "UPDATE requests SET status='archived', archived_at=? WHERE name=?",
-            ("now", self.REQ))
-        conn.commit()
-        conn.close()
+    def test_partial_failure_resumes(self):
+        (self.code / "web").rename(self.tmp / "web-hidden")
+        self.assertNotEqual(self.start().returncode, 0)
+        (self.tmp / "web-hidden").rename(self.code / "web")
+        self.start(check=True)
+        self.assertEqual(self.rows("SELECT count(*) FROM relations"), [(2,)])
+
+    def test_archived_request_refused(self):
+        self.start(check=True)
+        self.run_mwt("archive", self.REQ, check=True)
         r = self.start()
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("restore", r.stderr)
 
+    def test_request_path_is_a_file(self):
+        (self.ws / self.REQ).write_text("blocker")
+        r = self.start()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not a directory", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
 
-class ArchiveTest(StartTest):
-    def archive(self, req=None, force=False):
-        args = ["archive", req or self.REQ]
-        if force:
-            args.append("--force")
-        return self.run_mwt(args)
-
-    def test_a_clean_archive_removes_worktrees_keeps_dir(self):
-        self.run_mwt(self.init_args())
-        self.assertEqual(self.start().returncode, 0)
-        r = self.archive()
+    def test_workspace_with_spaces(self):
+        ws = self.tmp / "ws with space"
+        r = self.run_mwt("init", "--workspace-root", ws,
+                         "--code-root", self.code,
+                         "--branch-template", "feat/{req}", "--force")
         self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_mwt("start", "space-req", "--services", "api")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((ws / "space-req" / "api" / ".git").exists())
+
+    def test_concurrent_start_has_no_traceback(self):
+        env = self.env()
+        procs = [subprocess.Popen(["sh", str(MWT), "start", "req-c",
+                                   "--services", "api,web"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, env=env) for _ in range(2)]
+        results = [p.communicate() for p in procs]
+        self.assertTrue(any(p.returncode == 0 for p in procs))
+        for _, err in results:
+            self.assertNotIn("Traceback", err)
+        self.assertEqual(self.rows("SELECT count(*) FROM relations"), [(2,)])
+
+
+class ArchiveRestoreTest(Base):
+    REQ = "req-a"
+
+    def setUp(self):
+        super().setUp()
+        self.setup_ws()
+        self.run_mwt("start", self.REQ, "--services", "api,web", check=True)
+
+    def test_clean_archive_removes_worktrees_keeps_dir(self):
+        r = self.run_mwt("archive", self.REQ, check=True)
         self.assertFalse((self.ws / self.REQ / "api").exists())
         self.assertFalse((self.ws / self.REQ / "web").exists())
         self.assertTrue((self.ws / self.REQ).exists())
-        out = subprocess.run(["git", "-C", str(self.api), "worktree", "list"],
-                             capture_output=True, text=True).stdout
-        self.assertNotIn(str(self.ws / self.REQ / "api"), out)
-        conn = mwt.open_db(self.ws)
-        self.assertEqual(conn.execute(
-            "SELECT status FROM requests WHERE name=?", (self.REQ,)
-        ).fetchone()[0], "archived")
-        self.assertEqual(conn.execute(
-            "SELECT count(*) FROM relations WHERE removed_at IS NOT NULL"
-        ).fetchone()[0], 2)
-        conn.close()
+        self.assertEqual(self.rows("SELECT status FROM requests"), [("archived",)])
+        self.assertEqual(self.rows("SELECT count(*) FROM relations WHERE removed_at IS NOT NULL"),
+                         [(2,)])
 
-    def test_b_dirty_refused_without_force(self):
-        self.run_mwt(self.init_args())
-        self.assertEqual(self.start().returncode, 0)
+    def test_dirty_refused_without_force(self):
         wt = self.ws / self.REQ / "api"
         (wt / "README.md").write_text("modified\n")
-        r = self.archive()
+        r = self.run_mwt("archive", self.REQ)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("api", r.stderr)
         self.assertTrue(wt.exists())
-        conn = mwt.open_db(self.ws)
-        self.assertEqual(conn.execute(
-            "SELECT status FROM requests WHERE name=?", (self.REQ,)
-        ).fetchone()[0], "active")
-        conn.close()
+        self.assertEqual(self.rows("SELECT status FROM requests"), [("active",)])
 
-    def test_c_force_quarantines_untracked(self):
-        self.run_mwt(self.init_args())
-        self.assertEqual(self.start().returncode, 0)
+    def test_force_quarantines_untracked(self):
         wt = self.ws / self.REQ / "api"
         (wt / "notes.txt").write_text("scratch\n")
         (wt / "sub" / "dir").mkdir(parents=True)
         (wt / "sub" / "dir" / "deep.txt").write_text("deep\n")
-        r = self.archive(force=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(wt.exists())
+        self.run_mwt("archive", self.REQ, "--force", check=True)
         q = self.ws / self.REQ / "untracked-api"
         self.assertEqual((q / "notes.txt").read_text(), "scratch\n")
         self.assertEqual((q / "sub" / "dir" / "deep.txt").read_text(), "deep\n")
+        self.assertFalse(wt.exists())
 
-    def test_d_user_files_in_req_dir_survive(self):
-        self.run_mwt(self.init_args())
-        self.assertEqual(self.start().returncode, 0)
-        notes = self.ws / self.REQ / "my-notes.md"
-        notes.write_text("design notes\n")
-        r = self.archive()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(notes.read_text(), "design notes\n")
-
-    def test_e_force_quarantine_never_overwrites_previous_backup(self):
-        self.run_mwt(self.init_args())
-        self.assertEqual(self.start().returncode, 0)
+    def test_quarantine_keeps_previous_backup(self):
         wt = self.ws / self.REQ / "api"
         (wt / "notes.txt").write_text("round1\n")
-        self.assertEqual(self.archive(force=True).returncode, 0)
-        self.assertEqual(
-            (self.ws / self.REQ / "untracked-api" / "notes.txt").read_text(),
-            "round1\n")
-        # restore, re-create the same file, archive again
-        self.assertEqual(self.run_mwt(["restore", self.REQ]).returncode, 0)
+        self.run_mwt("archive", self.REQ, "--force", check=True)
+        self.run_mwt("restore", self.REQ, check=True)
         wt = self.ws / self.REQ / "api"
         (wt / "notes.txt").write_text("round2\n")
-        r = self.archive(force=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        self.run_mwt("archive", self.REQ, "--force", check=True)
         q = self.ws / self.REQ / "untracked-api"
-        self.assertEqual((q / "notes.txt").read_text(), "round1\n")  # untouched
-        backup2 = list(q.glob("notes*.*"))
-        self.assertEqual(len(backup2), 2, backup2)
-        contents = sorted(p.read_text() for p in backup2)
-        self.assertEqual(contents, ["round1\n", "round2\n"])
+        backups = sorted(p.read_text() for p in q.glob("notes*.*"))
+        self.assertEqual(backups, ["round1\n", "round2\n"])
 
+    def test_user_file_survives(self):
+        notes = self.ws / self.REQ / "my-notes.md"
+        notes.write_text("design notes\n")
+        self.run_mwt("archive", self.REQ, check=True)
+        self.assertEqual(notes.read_text(), "design notes\n")
 
-class RestoreStatusTest(StartTest):
-    def archive(self):
-        return self.run_mwt(["archive", self.REQ])
+    def test_archive_missing_worktree_is_recorded(self):
+        shutil.rmtree(self.ws / self.REQ / "api")
+        r = self.run_mwt("archive", self.REQ, check=True)
+        self.assertIn("missing", r.stdout)
+        self.assertEqual(self.rows("SELECT count(*) FROM relations WHERE removed_at IS NOT NULL"),
+                         [(2,)])
 
-    def test_a_archive_then_restore(self):
-        self.run_mwt(self.init_args())
-        self.assertEqual(self.start().returncode, 0)
-        self.assertEqual(self.archive().returncode, 0)
-        r = self.run_mwt(["restore", self.REQ])
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assert_is_worktree(self.ws / self.REQ / "api")
-        self.assert_is_worktree(self.ws / self.REQ / "web")
-        out = subprocess.run(
-            ["git", "-C", str(self.api), "rev-parse", "--verify",
-             f"feat/{self.REQ}"], capture_output=True, text=True)
-        self.assertEqual(out.returncode, 0)
-        conn = mwt.open_db(self.ws)
-        self.assertEqual(conn.execute(
-            "SELECT status FROM requests WHERE name=?", (self.REQ,)
-        ).fetchone()[0], "active")
-        self.assertEqual(conn.execute(
-            "SELECT count(*) FROM relations WHERE removed_at IS NULL"
-        ).fetchone()[0], 2)
-        conn.close()
+    def test_restore_round_trip(self):
+        self.run_mwt("archive", self.REQ, check=True)
+        self.run_mwt("restore", self.REQ, check=True)
+        self.assertTrue((self.ws / self.REQ / "api" / ".git").exists())
+        self.assertTrue((self.ws / self.REQ / "web" / ".git").exists())
+        self.assertEqual(self.rows("SELECT status FROM requests"), [("active",)])
+        self.assertEqual(self.rows("SELECT count(*) FROM relations WHERE removed_at IS NULL"),
+                         [(2,)])
 
-    def test_b_restore_with_occupied_path(self):
-        self.run_mwt(self.init_args())
-        self.assertEqual(self.start().returncode, 0)
-        self.assertEqual(self.archive().returncode, 0)
-        occupied = self.ws / self.REQ / "api"
-        occupied.mkdir(parents=True)
-        user_file = occupied / "user-file.txt"
-        user_file.write_text("keep me\n")
-        r = self.run_mwt(["restore", self.REQ])
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("api", r.stderr)
-        self.assertEqual(user_file.read_text(), "keep me\n")
-        self.assert_is_worktree(self.ws / self.REQ / "web")  # web restored
-
-    def test_c_restore_active_request_fails(self):
-        self.run_mwt(self.init_args())
-        self.assertEqual(self.start().returncode, 0)
-        r = self.run_mwt(["restore", self.REQ])
-        self.assertNotEqual(r.returncode, 0)
-
-    def test_e_restore_resumes_after_partial(self):
-        self.run_mwt(self.init_args())
-        self.assertEqual(self.start().returncode, 0)
-        self.assertEqual(self.archive().returncode, 0)
+    def test_restore_partial_resumes(self):
+        self.run_mwt("archive", self.REQ, check=True)
         occupied = self.ws / self.REQ / "api"
         occupied.mkdir(parents=True)
         (occupied / "u.txt").write_text("x\n")
-        r1 = self.run_mwt(["restore", self.REQ])
-        self.assertNotEqual(r1.returncode, 0)
+        self.assertNotEqual(self.run_mwt("restore", self.REQ).returncode, 0)
         (occupied / "u.txt").unlink()
         occupied.rmdir()
-        r2 = self.run_mwt(["restore", self.REQ])
-        self.assertEqual(r2.returncode, 0, r2.stderr)
-        self.assert_is_worktree(self.ws / self.REQ / "api")
-        self.assert_is_worktree(self.ws / self.REQ / "web")
-        conn = mwt.open_db(self.ws)
-        self.assertEqual(conn.execute(
-            "SELECT status FROM requests WHERE name=?", (self.REQ,)
-        ).fetchone()[0], "active")
-        conn.close()
+        self.run_mwt("restore", self.REQ, check=True)
+        self.assertTrue((self.ws / self.REQ / "api" / ".git").exists())
+        self.assertEqual(self.rows("SELECT status FROM requests"), [("active",)])
 
-    def test_d_status_overview_and_detail(self):
-        self.run_mwt(self.init_args())
-        self.assertEqual(self.start().returncode, 0)
-        r = self.run_mwt(["status"])
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(self.REQ, r.stdout)
-        self.assertIn("active", r.stdout)
-        r = self.run_mwt(["status", self.REQ])
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("api", r.stdout)
-        self.assertIn("dirty: no", r.stdout)
-        wt = self.ws / self.REQ / "api"
-        (wt / "README.md").write_text("modified\n")
-        r = self.run_mwt(["status", self.REQ])
-        self.assertIn("dirty: yes", r.stdout)
+    def test_restore_occupied_path_not_clobbered(self):
+        self.run_mwt("archive", self.REQ, check=True)
+        occupied = self.ws / self.REQ / "api"
+        occupied.mkdir(parents=True)
+        keep = occupied / "user.txt"
+        keep.write_text("keep\n")
+        r = self.run_mwt("restore", self.REQ)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(keep.read_text(), "keep\n")
+        self.assertTrue((self.ws / self.REQ / "web" / ".git").exists())
+
+    def test_restore_active_request_refused(self):
+        self.assertNotEqual(self.run_mwt("restore", self.REQ).returncode, 0)
+
+    def test_status_reports_dirty(self):
+        (self.ws / self.REQ / "api" / "README.md").write_text("modified\n")
+        out = self.run_mwt("status", self.REQ).stdout
+        self.assertIn("dirty: yes", out)
+        self.assertIn("api", out)
 
 
-class MakeRepoTest(TempRootTestCase):
-    def test_repo_has_git_dir_and_commit(self):
-        repo = make_repo(self.tmp, "api")
-        self.assertTrue((repo / ".git").exists())
-        out = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "HEAD"],
-            check=True, capture_output=True, text=True).stdout.strip()
-        self.assertEqual(len(out), 40)
+class StatusTest(Base):
+    def test_overview_and_detail(self):
+        self.setup_ws()
+        self.run_mwt("start", "req-s", "--services", "api", check=True)
+        out = self.run_mwt("status").stdout
+        self.assertIn("req-s", out)
+        self.assertIn("active", out)
+        out = self.run_mwt("status", "req-s").stdout
+        self.assertIn("api", out)
+        self.assertIn("dirty: no", out)
+
+
+class MissingWorkspaceTest(Base):
+    def test_deleted_workspace_is_clean_error(self):
+        self.setup_ws()
+        shutil.rmtree(self.ws)
+        r = self.run_mwt("list")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("workspace root not found", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
 
 
 if __name__ == "__main__":
