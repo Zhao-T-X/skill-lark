@@ -2,7 +2,10 @@
 
 [![skills.sh](https://skills.sh/b/Zhao-T-X/skill-lark)](https://skills.sh/Zhao-T-X/skill-lark)
 
-飞书卡片设计 Agent Skill 集合。当前包含一个 Skill：`feishu-card-design`，用于设计、改进、评审或实现飞书交互式 Card 2.0 监控告警卡片，以移动端优先为核心，让读者在首屏即可看清**受影响对象、异常问题、影响范围**。
+Agent Skill 集合。当前包含两个 Skill：
+
+- `feishu-card-design`：设计、改进、评审或实现飞书交互式 Card 2.0 监控告警卡片，以移动端优先为核心，让读者在首屏即可看清**受影响对象、异常问题、影响范围**。
+- `multi-worktree`：跨仓库需求工作区——对话确认需求涉及的服务后，一次性为所有项目建分支、建 worktree，并支持归档与恢复。
 
 ## 安装
 
@@ -16,6 +19,12 @@ npx skills add Zhao-T-X/skill-lark
 
 ```bash
 npx skills add Zhao-T-X/skill-lark --skill feishu-card-design
+```
+
+只安装 `multi-worktree` 这一个 Skill：
+
+```bash
+npx skills add Zhao-T-X/skill-lark --skill multi-worktree
 ```
 
 CLI 会自动识别当前使用的 Agent（Claude Code、Cursor、Windsurf 等）并安装到对应目录，也可用 `-a` 指定目标：
@@ -47,22 +56,37 @@ cp -r skill-lark/skills/feishu-card-design .claude/skills/   # Claude Code 示�
 - 「评审这张告警卡片的首屏结构」
 - 「根据这份数据生成 Card 2.0 JSON」
 
+### multi-worktree
+
+跨仓库需求工作区管理。首次运行登记本机服务仓库清单与分支命名习惯（存 sqlite），之后每个需求通过对话确认涉及的服务，自动为所有项目创建统一命名的分支与 worktree，归档后可随时恢复现场。适用请求示例：
+
+- 「这个需求涉及 api 和 web 两个服务，帮我建工作区」
+- 「把这个需求的现场归档」
+- 「恢复上个月的 XX 需求工作区」
+
 ## 目录结构
 
 ```
 skill-lark/
-└── skills/
-    └── feishu-card-design/
-        ├── SKILL.md              # Skill 主文档：设计原则与工作流程
-        ├── references/
-        │   ├── format.md         # 格式选择决策表（卡片 vs 列表 vs 文档）
-        │   ├── density.md        # 首屏信息密度预算与突出层级
-        │   ├── components.md     # Card 2.0 组件标签选择指南
-        │   ├── transpose.md      # 宽表格转置为分组块的方法
-        │   ├── acceptance.md     # 卡片评分与验收检查清单
-        │   └── refinements.md    # 已知差距与源设计规范的调和说明
-        └── agents/
-            └── openai.yaml       # Codex UI 元数据
+├── skills/
+│   ├── feishu-card-design/
+│   │   ├── SKILL.md              # Skill 主文档：设计原则与工作流程
+│   │   ├── references/
+│   │   │   ├── format.md         # 格式选择决策表（卡片 vs 列表 vs 文档）
+│   │   │   ├── density.md        # 首屏信息密度预算与突出层级
+│   │   │   ├── components.md     # Card 2.0 组件标签选择指南
+│   │   │   ├── transpose.md      # 宽表格转置为分组块的方法
+│   │   │   ├── acceptance.md     # 卡片评分与验收检查清单
+│   │   │   └── refinements.md    # 已知差距与源设计规范的调和说明
+│   │   └── agents/
+│   │       └── openai.yaml       # Codex UI 元数据
+│   └── multi-worktree/
+│       ├── SKILL.md              # Skill 主文档：初始化、建需求、归档/恢复流程
+│       ├── scripts/
+│       │   ├── mwt.py            # 状态与 git 操作 CLI（sqlite 唯一事实来源）
+│       │   └── test_mwt.py       # 集成测试（stdlib unittest）
+│       └── agents/
+│           └── openai.yaml       # Codex UI 元数据
 ```
 
 ## 核心设计原则

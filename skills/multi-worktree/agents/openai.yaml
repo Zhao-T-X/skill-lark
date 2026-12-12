@@ -1,0 +1,3 @@
+interface:
+  display_name: "Multi Worktree"
+  short_description: "Per-requirement worktree workspaces across repos"
