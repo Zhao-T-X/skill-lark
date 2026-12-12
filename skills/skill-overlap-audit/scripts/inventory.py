@@ -1,7 +1,24 @@
 #!/usr/bin/env python3
 """Read-only inventory of local Agent Skills."""
 
+import os
+import re
+from urllib.parse import unquote, urlsplit
 from pathlib import Path
+
+
+MAX_FILE_BYTES = 256 * 1024
+MAX_SKILL_BYTES = 1024 * 1024
+SKIP_DIRS = {
+    ".git",
+    "node_modules",
+    "vendor",
+    "__pycache__",
+    ".venv",
+    "venv",
+}
+MARKDOWN_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.S)
 
 
 USER_ROOTS = (
@@ -103,3 +120,209 @@ def discover_skills(roots: list[dict]) -> tuple[list[dict], list[dict]]:
         skill["sources"].sort(key=lambda source: (source["scope"], source["path"]))
     diagnostics.sort(key=lambda item: (item["path"], item["message"]))
     return skills, diagnostics
+
+
+def _is_within(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _kind(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix in {".md", ".mdx"}:
+        return "markdown"
+    if suffix in {".py", ".sh", ".bash", ".js", ".ts", ".rb", ".go", ".rs"}:
+        return "script"
+    if suffix in {".yaml", ".yml", ".json", ".toml", ".ini", ".cfg", ".conf", ".xml"}:
+        return "config"
+    return "text"
+
+
+def _extract_frontmatter(
+    text: str, skill_path: Path
+) -> tuple[str | None, str | None, str | None, list[dict]]:
+    match = FRONTMATTER_RE.match(text)
+    if not match:
+        return None, None, None, [{
+            "path": str(skill_path),
+            "message": "malformed or missing SKILL.md frontmatter",
+        }]
+    raw = match.group(1)
+    name = None
+    description = None
+    lines = raw.splitlines()
+    for index, line in enumerate(lines):
+        name_match = re.match(r"^name:\s*(.*?)\s*$", line)
+        if name_match:
+            name = name_match.group(1).strip("'\"") or None
+        desc_match = re.match(r"^description:\s*(.*)$", line)
+        if not desc_match:
+            continue
+        value = desc_match.group(1).strip()
+        if value in {">", "|", ">-", "|-"}:
+            block = []
+            for following in lines[index + 1:]:
+                if following and not following[0].isspace():
+                    break
+                block.append(following.strip())
+            description = " ".join(part for part in block if part) or None
+        else:
+            description = value.strip("'\"") or None
+    return raw, name, description, []
+
+
+def _markdown_link_diagnostics(path: Path, text: str, root: Path) -> list[dict]:
+    diagnostics = []
+    for match in MARKDOWN_LINK_RE.finditer(text):
+        target = match.group(1).strip().split()[0].strip("<>")
+        parsed = urlsplit(target)
+        if parsed.scheme or target.startswith("#") or not parsed.path:
+            continue
+        destination = (path.parent / unquote(parsed.path)).resolve(strict=False)
+        if not _is_within(destination, root):
+            diagnostics.append({
+                "path": str(path),
+                "message": f"reference outside skill root skipped: {target}",
+            })
+        elif not destination.exists():
+            diagnostics.append({
+                "path": str(path),
+                "message": f"referenced file not found: {target}",
+            })
+    return diagnostics
+
+
+def collect_skill(skill_dir: Path) -> tuple[dict, list[dict]]:
+    """Read bounded text files in a skill without executing their contents."""
+    root = skill_dir.resolve(strict=False)
+    skill_file = root / "SKILL.md"
+    diagnostics = []
+    records = []
+    total_bytes = 0
+
+    def walk_error(exc):
+        diagnostics.append({
+            "path": str(getattr(exc, "filename", root)),
+            "message": f"cannot read skill content: {exc}",
+        })
+
+    file_paths = []
+    for current, dirs, filenames in os.walk(root, topdown=True, followlinks=False, onerror=walk_error):
+        current_path = Path(current)
+        kept_dirs = []
+        for dirname in sorted(dirs):
+            child = current_path / dirname
+            if dirname in SKIP_DIRS:
+                diagnostics.append({
+                    "path": str(child),
+                    "message": f"excluded dependency/cache directory skipped: {dirname}",
+                })
+            elif child.is_symlink():
+                diagnostics.append({
+                    "path": str(child),
+                    "message": "directory symlink skipped",
+                })
+            else:
+                kept_dirs.append(dirname)
+        dirs[:] = kept_dirs
+        for filename in filenames:
+            path = current_path / filename
+            resolved = path.resolve(strict=False)
+            if not _is_within(resolved, root):
+                diagnostics.append({
+                    "path": str(path),
+                    "message": "file symlink outside skill root skipped",
+                })
+                continue
+            file_paths.append(path)
+
+    file_paths.sort(key=lambda path: (path != skill_file, path.relative_to(root).as_posix().casefold()))
+    for path in file_paths:
+        relative = path.relative_to(root).as_posix()
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            diagnostics.append({"path": str(path), "message": f"cannot stat file: {exc}"})
+            continue
+        if size > MAX_FILE_BYTES:
+            read_limit = MAX_FILE_BYTES
+        else:
+            read_limit = size
+        available = max(0, MAX_SKILL_BYTES - total_bytes)
+        allowed = min(read_limit, available)
+        truncated = size > allowed
+        try:
+            with path.open("rb") as stream:
+                raw_bytes = stream.read(allowed + 1 if allowed < size else allowed)
+        except OSError as exc:
+            diagnostics.append({"path": str(path), "message": f"cannot read file: {exc}"})
+            continue
+        if b"\x00" in raw_bytes:
+            diagnostics.append({"path": str(path), "message": "binary file skipped"})
+            continue
+        content_bytes = raw_bytes[:allowed]
+        try:
+            content = content_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            diagnostics.append({
+                "path": str(path),
+                "message": "binary or non-UTF-8 file skipped",
+            })
+            continue
+        if size > MAX_FILE_BYTES:
+            diagnostics.append({
+                "path": str(path),
+                "message": f"file size limit reached ({MAX_FILE_BYTES} bytes)",
+            })
+        if size > allowed and allowed == MAX_SKILL_BYTES - total_bytes:
+            diagnostics.append({
+                "path": str(path),
+                "message": f"skill size limit reached ({MAX_SKILL_BYTES} bytes)",
+            })
+        record = {
+            "relative_path": relative,
+            "kind": _kind(path),
+            "content": content,
+            "truncated": truncated,
+        }
+        records.append(record)
+        total_bytes += len(content_bytes)
+        if path.suffix.lower() in {".md", ".mdx"}:
+            diagnostics.extend(_markdown_link_diagnostics(path, content, root))
+
+    skill_md = next((record["content"] for record in records
+                     if record["relative_path"] == "SKILL.md"), "")
+    frontmatter, name, description, frontmatter_diagnostics = _extract_frontmatter(
+        skill_md, skill_file)
+    diagnostics.extend(frontmatter_diagnostics)
+    skill = {
+        "name": name or root.name,
+        "path": str(root),
+        "frontmatter": frontmatter,
+        "description": description,
+        "files": records,
+    }
+    diagnostics.sort(key=lambda item: (item["path"], item["message"]))
+    return skill, diagnostics
+
+
+def build_inventory(roots: list[dict], skills: list[dict]) -> dict:
+    """Collect all discovered skill contents into the versioned JSON shape."""
+    collected = []
+    diagnostics = []
+    for discovered in skills:
+        skill, skill_diagnostics = collect_skill(Path(discovered["path"]))
+        skill["sources"] = discovered.get("sources", [])
+        collected.append(skill)
+        diagnostics.extend(skill_diagnostics)
+    collected.sort(key=lambda skill: (skill["name"].casefold(), skill["path"]))
+    diagnostics.sort(key=lambda item: (item["path"], item["message"]))
+    return {
+        "schema_version": 1,
+        "roots": roots,
+        "skills": collected,
+        "diagnostics": diagnostics,
+    }
