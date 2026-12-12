@@ -107,6 +107,20 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(diagnostics[0]["path"], str(missing))
         self.assertIn("not found", diagnostics[0]["message"].lower())
 
+    def test_discovery_skill_limit_reports_omitted_coverage(self):
+        root = self.base / "many-skills"
+        root.mkdir()
+        self.make_skill(root, "alpha")
+        self.make_skill(root, "beta")
+
+        with mock.patch.object(inventory, "MAX_SKILLS", 1, create=True):
+            skills, diagnostics = inventory.discover_skills([
+                {"path": str(root), "scope": "explicit"}])
+
+        self.assertEqual(len(skills), 1)
+        self.assertTrue(any("skill discovery limit" in d["message"]
+                            for d in diagnostics))
+
 
 class ContentCollectionTest(unittest.TestCase):
     def setUp(self):
@@ -171,6 +185,26 @@ class ContentCollectionTest(unittest.TestCase):
         self.assertTrue(any("binary" in d["message"].lower() for d in diagnostics))
         self.assertTrue(any("vendor" in d["message"] for d in diagnostics))
 
+    def test_secret_and_unrecognized_files_are_not_collected(self):
+        (self.skill_dir / "SKILL.md").write_text("---\nname: sample\n---\n")
+        (self.skill_dir / "settings.yaml").write_text("mode: safe\n")
+        (self.skill_dir / ".env").write_text("ACCESS_TOKEN=fixture-secret\n")
+        (self.skill_dir / "private.pem").write_text(
+            "-----BEGIN PRIVATE KEY-----\nfixture-private-key\n"
+        )
+        (self.skill_dir / "debug.log").write_text("private conversation content\n")
+
+        skill, diagnostics = inventory.collect_skill(self.skill_dir)
+
+        paths = {record["relative_path"] for record in skill["files"]}
+        self.assertEqual(paths, {"SKILL.md", "settings.yaml"})
+        serialized = json.dumps(skill)
+        self.assertNotIn("fixture-secret", serialized)
+        self.assertNotIn("fixture-private-key", serialized)
+        self.assertNotIn("private conversation content", serialized)
+        self.assertTrue(any("sensitive" in d["message"] for d in diagnostics))
+        self.assertTrue(any("unsupported" in d["message"] for d in diagnostics))
+
     def test_malformed_frontmatter_and_missing_reference_are_reported(self):
         (self.skill_dir / "SKILL.md").write_text(
             "---\nname: sample\n[guide](missing.md)\n"
@@ -182,6 +216,18 @@ class ContentCollectionTest(unittest.TestCase):
         messages = " ".join(d["message"].lower() for d in diagnostics)
         self.assertIn("frontmatter", messages)
         self.assertIn("missing", messages)
+
+    def test_invalid_yaml_scalar_is_reported_even_with_valid_fences(self):
+        (self.skill_dir / "SKILL.md").write_text(
+            "---\nname: sample\ndescription: [unterminated\n---\n"
+        )
+
+        skill, diagnostics = inventory.collect_skill(self.skill_dir)
+
+        self.assertIsNone(skill["description"])
+        self.assertTrue(any("frontmatter" in d["message"].lower()
+                            and "invalid" in d["message"].lower()
+                            for d in diagnostics))
 
     def test_unreadable_file_is_reported_without_aborting_inventory(self):
         skill_md = self.skill_dir / "SKILL.md"
@@ -218,6 +264,20 @@ class ContentCollectionTest(unittest.TestCase):
         self.assertLessEqual(len(record["content"].encode("utf-8")), 40)
         self.assertTrue(any("file size limit" in d["message"] for d in diagnostics))
 
+    def test_utf8_character_cut_by_file_limit_keeps_truncated_record(self):
+        prefix = "---\nname: sample\n---\n"
+        (self.skill_dir / "SKILL.md").write_text(prefix + ("中" * 20))
+        cap = len(prefix.encode("utf-8")) + 1
+
+        with mock.patch.object(inventory, "MAX_FILE_BYTES", cap):
+            skill, diagnostics = inventory.collect_skill(self.skill_dir)
+
+        self.assertEqual(len(skill["files"]), 1)
+        record = skill["files"][0]
+        self.assertTrue(record["truncated"])
+        self.assertEqual(record["content"], prefix)
+        self.assertTrue(any("file size limit" in d["message"] for d in diagnostics))
+
     def test_total_skill_size_limit_marks_remaining_content_truncated(self):
         (self.skill_dir / "SKILL.md").write_text("---\nname: sample\n---\n")
         (self.skill_dir / "a.md").write_text("a" * 20)
@@ -244,6 +304,33 @@ class ContentCollectionTest(unittest.TestCase):
         self.assertEqual(result["skills"][0]["name"], "sample")
         self.assertEqual(result["skills"][0]["description"], "useful skill")
         self.assertEqual(result["diagnostics"], diagnostics)
+
+    def test_build_inventory_enforces_scan_wide_file_and_byte_budgets(self):
+        root = self.base / "bounded-skills"
+        first = root / "alpha"
+        second = root / "beta"
+        first.mkdir(parents=True)
+        second.mkdir(parents=True)
+        for skill_dir, name in ((first, "alpha"), (second, "beta")):
+            (skill_dir / "SKILL.md").write_text(
+                f"---\nname: {name}\n---\n" + ("x" * 20)
+            )
+            (skill_dir / "guide.md").write_text("y" * 40)
+        roots = [{"path": str(root), "scope": "explicit"}]
+        skills, _ = inventory.discover_skills(roots)
+
+        with mock.patch.object(inventory, "MAX_FILES_PER_SKILL", 10, create=True):
+            with mock.patch.object(inventory, "MAX_TOTAL_FILES", 3, create=True):
+                with mock.patch.object(inventory, "MAX_TOTAL_BYTES", 60, create=True):
+                    result = inventory.build_inventory(roots, skills)
+
+        records = [record for skill in result["skills"] for record in skill["files"]]
+        content_bytes = sum(len(record["content"].encode("utf-8")) for record in records)
+        self.assertLessEqual(len(records), 3)
+        self.assertLessEqual(content_bytes, 60)
+        self.assertTrue(any(
+            "total" in d["message"].lower() and "limit" in d["message"].lower()
+            for d in result["diagnostics"]))
 
 
 class CandidateAndCliTest(unittest.TestCase):
@@ -352,6 +439,45 @@ class CandidateAndCliTest(unittest.TestCase):
         self.assertEqual(result, 0)
         parsed = json.loads(output_path.read_text())
         self.assertEqual(len(parsed["skills"]), 1)
+
+    def test_output_exclusive_create_closes_no_overwrite_race(self):
+        self.make_skill("one", "inventory skills")
+        output_path = self.base / "inventory.json"
+        output_path.write_text("created by a concurrent run")
+        original_exists = Path.exists
+
+        def pretend_not_exists(path):
+            if path.resolve(strict=False) == output_path.resolve():
+                return False
+            return original_exists(path)
+
+        with mock.patch.object(Path, "exists", pretend_not_exists):
+            with contextlib.redirect_stderr(io.StringIO()):
+                result = inventory.main([
+                    "--root", str(self.root), "--home", str(self.home),
+                    "--cwd", str(self.cwd), "--output", str(output_path)])
+
+        self.assertEqual(result, 1)
+        self.assertEqual(output_path.read_text(), "created by a concurrent run")
+
+    def test_cli_stops_candidate_pair_evaluations_at_configured_limit(self):
+        for i in range(20):
+            self.make_skill(f"skill-{i:02}", "shared inventory audit")
+        output = io.StringIO()
+        with mock.patch.object(inventory, "MAX_CANDIDATE_EVALUATIONS", 10, create=True):
+            with contextlib.redirect_stdout(output):
+                result = inventory.main([
+                    "--root", str(self.root),
+                    "--home", str(self.home),
+                    "--cwd", str(self.cwd),
+                ])
+
+        self.assertEqual(result, 0)
+        parsed = json.loads(output.getvalue())
+        self.assertLessEqual(len(parsed["candidate_pairs"]), 200)
+        self.assertTrue(any(
+            "candidate evaluation limit" in d["message"].lower()
+            for d in parsed["diagnostics"]))
 
     def test_end_to_end_inventory_covers_sources_and_does_not_execute_or_write(self):
         personal_root = self.home / ".agents" / "skills"

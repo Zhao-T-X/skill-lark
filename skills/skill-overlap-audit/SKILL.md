@@ -34,6 +34,7 @@ Compare what skills do, when they apply, and what they instruct—not just wheth
 5. **Recommend; do not modify.** Suggest a specific next step—such as narrow a trigger, clarify precedence, merge genuinely duplicated guidance, or keep complementary skills separate. Never edit, rename, move, enable, disable, merge, or delete a skill as part of this audit.
 
 6. **Offer runtime-record review only when relevant.** If the user asks to verify what happened in actual runs, explain which records and time range would be needed and ask permission for that exact scope before reading anything. Do not inspect logs, conversation history, or telemetry before explicit permission. If permission is not granted, keep the report static. Separate observations from supplied records from static estimates, and do not treat a small sample as a future probability.
+7. **Minimize and protect authorized records.** Permission to inspect a scoped log is not permission to copy full records elsewhere. Read only the entries and surrounding context needed for the question; report timestamps, skill identifiers, findings, and only minimal redacted excerpts. Do not create separate exports, upload records to external services, or retain raw copies. If the host's processing or retention of records is unknown or may exceed the authorized scope, explain that before reading and request permission to process the data in this environment; otherwise ask the user to provide redacted excerpts.
 
 ## Report
 
@@ -44,5 +45,6 @@ Use the structure and required fields in [report-format.md](references/report-fo
 - Never report a static score as “X% probability,” “X% chance,” or a measured trigger rate.
 - Never infer runtime use from a description or lexical match.
 - Never access runtime records without the user's explicit, scoped permission.
+- Never copy full runtime records or raw conversations into a report, external service, or separate retained file.
 - Never silently omit unreadable, truncated, skipped, or out-of-scope content from the coverage summary.
 - Never modify installed skills during an audit.

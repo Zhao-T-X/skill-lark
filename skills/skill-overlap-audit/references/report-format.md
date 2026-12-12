@@ -43,4 +43,4 @@ State that static scores are heuristic assessments, **not measured runtime proba
 
 ### Optional Runtime Review
 
-Only after explicit permission and actual record inspection, add a separate section with the authorized sources and time range, observed examples, and limits of that sample. Do not merge this evidence into the static score without explaining the distinction.
+Only after explicit permission and actual record inspection, add a separate section with the authorized sources and time range, observed examples, and limits of that sample. Include only the minimum redacted evidence needed; never paste full records or raw conversations, create separate exports, or upload them to external services. Do not merge this evidence into the static score without explaining the distinction. If the host's processing or retention cannot be established, disclose that before reading and request permission to process records in this environment; otherwise ask the user for redacted excerpts.

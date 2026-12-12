@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Read-only inventory of local Agent Skills."""
 
+from __future__ import annotations
+
 import argparse
 import itertools
 import json
@@ -13,7 +15,12 @@ from pathlib import Path
 
 MAX_FILE_BYTES = 256 * 1024
 MAX_SKILL_BYTES = 1024 * 1024
+MAX_SKILLS = 500
+MAX_FILES_PER_SKILL = 200
+MAX_TOTAL_FILES = 5000
+MAX_TOTAL_BYTES = 16 * 1024 * 1024
 MAX_CANDIDATE_PAIRS = 200
+MAX_CANDIDATE_EVALUATIONS = 100_000
 SKIP_DIRS = {
     ".git",
     "node_modules",
@@ -22,6 +29,39 @@ SKIP_DIRS = {
     ".venv",
     "venv",
 }
+SKIP_SENSITIVE_DIRS = {
+    ".aws",
+    ".ssh",
+    "certs",
+    "credentials",
+    "private",
+    "secrets",
+}
+SENSITIVE_FILE_NAMES = {
+    ".netrc",
+    ".npmrc",
+    "credentials",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "id_rsa",
+    "secret",
+    "secrets",
+    "token",
+}
+SENSITIVE_SUFFIXES = {".key", ".pem", ".p12", ".pfx", ".pkey", ".keystore"}
+BINARY_SUFFIXES = {
+    ".bin", ".bmp", ".gif", ".gz", ".ico", ".jpeg", ".jpg", ".pdf",
+    ".png", ".so", ".tar", ".woff", ".woff2", ".zip",
+}
+SUPPORTED_SUFFIXES = {
+    ".md", ".mdx", ".txt",
+    ".py", ".sh", ".bash", ".zsh", ".js", ".jsx", ".ts", ".tsx",
+    ".rb", ".go", ".rs", ".java", ".sql",
+    ".yaml", ".yml", ".json", ".jsonl", ".toml", ".ini", ".cfg", ".conf", ".xml",
+    ".html", ".css",
+}
+SUPPORTED_BASENAMES = {"makefile", "dockerfile", "justfile", "taskfile"}
 MARKDOWN_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.S)
 
@@ -70,6 +110,7 @@ def discover_skills(roots: list[dict]) -> tuple[list[dict], list[dict]]:
     """Find immediate skill children and deduplicate resolved skill paths."""
     by_path = {}
     diagnostics = []
+    skill_limit_reached = False
     for root in roots:
         root_path = Path(root["path"])
         if not root_path.exists():
@@ -108,6 +149,17 @@ def discover_skills(roots: list[dict]) -> tuple[list[dict], list[dict]]:
                 })
                 continue
             key = str(canonical)
+            if key not in by_path and len(by_path) >= MAX_SKILLS:
+                diagnostics.append({
+                    "path": str(root_path),
+                    "message": (
+                        f"skill discovery limit reached ({MAX_SKILLS}); "
+                        "additional skills or sources may be omitted"
+                    ),
+                    "scope": root.get("scope", "unknown"),
+                })
+                skill_limit_reached = True
+                break
             skill = by_path.setdefault(key, {
                 "path": key,
                 "name": child.name,
@@ -119,6 +171,8 @@ def discover_skills(roots: list[dict]) -> tuple[list[dict], list[dict]]:
             }
             if source not in skill["sources"]:
                 skill["sources"].append(source)
+        if skill_limit_reached:
+            break
 
     skills = sorted(by_path.values(), key=lambda skill: (skill["name"].casefold(), skill["path"]))
     for skill in skills:
@@ -135,15 +189,38 @@ def _is_within(path: Path, parent: Path) -> bool:
         return False
 
 
-def _kind(path: Path) -> str:
+def _kind(path: Path) -> str | None:
+    if path.name.casefold() in SUPPORTED_BASENAMES:
+        return "script" if path.name.casefold() in {"makefile", "justfile"} else "config"
     suffix = path.suffix.lower()
     if suffix in {".md", ".mdx"}:
         return "markdown"
     if suffix in {".py", ".sh", ".bash", ".js", ".ts", ".rb", ".go", ".rs"}:
         return "script"
-    if suffix in {".yaml", ".yml", ".json", ".toml", ".ini", ".cfg", ".conf", ".xml"}:
+    if suffix in SUPPORTED_SUFFIXES and suffix not in {
+        ".md", ".mdx", ".txt", ".py", ".sh", ".bash", ".zsh",
+        ".js", ".jsx", ".ts", ".tsx", ".rb", ".go", ".rs", ".java", ".sql",
+        ".html", ".css",
+    }:
         return "config"
-    return "text"
+    if suffix in SUPPORTED_SUFFIXES:
+        return "text"
+    return None
+
+
+def _is_sensitive_file(path: Path, root: Path) -> bool:
+    relative_parts = {part.casefold() for part in path.relative_to(root).parts[:-1]}
+    if relative_parts & SKIP_SENSITIVE_DIRS:
+        return True
+    name = path.name.casefold()
+    if name == ".env" or name.startswith(".env."):
+        return True
+    if name in SENSITIVE_FILE_NAMES or any(
+        name.startswith(prefix)
+        for prefix in ("credentials.", "secrets.", "secret.", "token.")
+    ):
+        return True
+    return path.suffix.casefold() in SENSITIVE_SUFFIXES
 
 
 def _extract_frontmatter(
@@ -158,11 +235,19 @@ def _extract_frontmatter(
     raw = match.group(1)
     name = None
     description = None
+    diagnostics = []
     lines = raw.splitlines()
     for index, line in enumerate(lines):
         name_match = re.match(r"^name:\s*(.*?)\s*$", line)
         if name_match:
-            name = name_match.group(1).strip("'\"") or None
+            value = name_match.group(1).strip()
+            if _invalid_scalar(value):
+                diagnostics.append({
+                    "path": str(skill_path),
+                    "message": "invalid frontmatter scalar for name",
+                })
+            else:
+                name = value.strip("'\"") or None
         desc_match = re.match(r"^description:\s*(.*)$", line)
         if not desc_match:
             continue
@@ -174,9 +259,28 @@ def _extract_frontmatter(
                     break
                 block.append(following.strip())
             description = " ".join(part for part in block if part) or None
+        elif _invalid_scalar(value):
+            diagnostics.append({
+                "path": str(skill_path),
+                "message": "invalid frontmatter scalar for description",
+            })
         else:
             description = value.strip("'\"") or None
-    return raw, name, description, []
+    return raw, name, description, diagnostics
+
+
+def _invalid_scalar(value: str) -> bool:
+    if not value:
+        return False
+    if value.startswith("[") and "]" not in value:
+        return True
+    if value.startswith("{") and "}" not in value:
+        return True
+    if value.startswith("'") and (len(value) == 1 or not value.endswith("'")):
+        return True
+    if value.startswith('"') and (len(value) == 1 or not value.endswith('"')):
+        return True
+    return False
 
 
 def _markdown_link_diagnostics(path: Path, text: str, root: Path) -> list[dict]:
@@ -200,13 +304,18 @@ def _markdown_link_diagnostics(path: Path, text: str, root: Path) -> list[dict]:
     return diagnostics
 
 
-def collect_skill(skill_dir: Path) -> tuple[dict, list[dict]]:
-    """Read bounded text files in a skill without executing their contents."""
+def collect_skill(
+    skill_dir: Path, budget: dict | None = None
+) -> tuple[dict, list[dict]]:
+    """Read bounded, relevant text files without executing or exporting them."""
     root = skill_dir.resolve(strict=False)
     skill_file = root / "SKILL.md"
     diagnostics = []
     records = []
-    total_bytes = 0
+    budget = budget if budget is not None else {"files": 0, "bytes": 0}
+    local_files = 0
+    local_bytes = 0
+    stop_walk = False
 
     def walk_error(exc):
         diagnostics.append({
@@ -214,16 +323,23 @@ def collect_skill(skill_dir: Path) -> tuple[dict, list[dict]]:
             "message": f"cannot read skill content: {exc}",
         })
 
-    file_paths = []
-    for current, dirs, filenames in os.walk(root, topdown=True, followlinks=False, onerror=walk_error):
+    for current, dirs, filenames in os.walk(
+        root, topdown=True, followlinks=False, onerror=walk_error
+    ):
         current_path = Path(current)
         kept_dirs = []
         for dirname in sorted(dirs):
             child = current_path / dirname
+            lowered = dirname.casefold()
             if dirname in SKIP_DIRS:
                 diagnostics.append({
                     "path": str(child),
                     "message": f"excluded dependency/cache directory skipped: {dirname}",
+                })
+            elif lowered in SKIP_SENSITIVE_DIRS:
+                diagnostics.append({
+                    "path": str(child),
+                    "message": f"sensitive directory skipped: {dirname}",
                 })
             elif child.is_symlink():
                 diagnostics.append({
@@ -233,7 +349,34 @@ def collect_skill(skill_dir: Path) -> tuple[dict, list[dict]]:
             else:
                 kept_dirs.append(dirname)
         dirs[:] = kept_dirs
+
+        filenames = sorted(filenames, key=str.casefold)
+        if current_path == root and "SKILL.md" in filenames:
+            filenames.remove("SKILL.md")
+            filenames.insert(0, "SKILL.md")
         for filename in filenames:
+            if local_files >= MAX_FILES_PER_SKILL:
+                diagnostics.append({
+                    "path": str(root),
+                    "message": (
+                        f"per-skill file limit reached ({MAX_FILES_PER_SKILL}); "
+                        "additional files may be omitted"
+                    ),
+                })
+                stop_walk = True
+                break
+            if budget["files"] >= MAX_TOTAL_FILES:
+                diagnostics.append({
+                    "path": str(root),
+                    "message": (
+                        f"scan-wide total file limit reached ({MAX_TOTAL_FILES}); "
+                        "remaining skill files were omitted"
+                    ),
+                })
+                stop_walk = True
+                break
+            local_files += 1
+            budget["files"] += 1
             path = current_path / filename
             resolved = path.resolve(strict=False)
             if not _is_within(resolved, root):
@@ -242,61 +385,112 @@ def collect_skill(skill_dir: Path) -> tuple[dict, list[dict]]:
                     "message": "file symlink outside skill root skipped",
                 })
                 continue
-            file_paths.append(path)
+            relative = path.relative_to(root).as_posix()
+            if _is_sensitive_file(path, root):
+                diagnostics.append({
+                    "path": str(path),
+                    "message": "sensitive file skipped; contents were not read",
+                })
+                continue
+            if path.suffix.casefold() in BINARY_SUFFIXES:
+                diagnostics.append({
+                    "path": str(path),
+                    "message": "binary file skipped",
+                })
+                continue
+            kind = _kind(path)
+            if kind is None:
+                diagnostics.append({
+                    "path": str(path),
+                    "message": "unsupported file type skipped",
+                })
+                continue
+            available_skill = max(0, MAX_SKILL_BYTES - local_bytes)
+            available_total = max(0, MAX_TOTAL_BYTES - budget["bytes"])
+            if available_skill == 0:
+                diagnostics.append({
+                    "path": str(root),
+                    "message": (
+                        f"per-skill byte limit reached ({MAX_SKILL_BYTES}); "
+                        "additional files may be omitted"
+                    ),
+                })
+                stop_walk = True
+                break
+            if available_total == 0:
+                diagnostics.append({
+                    "path": str(root),
+                    "message": (
+                        f"scan-wide total byte limit reached ({MAX_TOTAL_BYTES}); "
+                        "remaining skill files were omitted"
+                    ),
+                })
+                stop_walk = True
+                break
+            try:
+                size = path.stat().st_size
+            except OSError as exc:
+                diagnostics.append({"path": str(path), "message": f"cannot stat file: {exc}"})
+                continue
 
-    file_paths.sort(key=lambda path: (path != skill_file, path.relative_to(root).as_posix().casefold()))
-    for path in file_paths:
-        relative = path.relative_to(root).as_posix()
-        try:
-            size = path.stat().st_size
-        except OSError as exc:
-            diagnostics.append({"path": str(path), "message": f"cannot stat file: {exc}"})
-            continue
-        if size > MAX_FILE_BYTES:
-            read_limit = MAX_FILE_BYTES
-        else:
-            read_limit = size
-        available = max(0, MAX_SKILL_BYTES - total_bytes)
-        allowed = min(read_limit, available)
-        truncated = size > allowed
-        try:
-            with path.open("rb") as stream:
-                raw_bytes = stream.read(allowed + 1 if allowed < size else allowed)
-        except OSError as exc:
-            diagnostics.append({"path": str(path), "message": f"cannot read file: {exc}"})
-            continue
-        if b"\x00" in raw_bytes:
-            diagnostics.append({"path": str(path), "message": "binary file skipped"})
-            continue
-        content_bytes = raw_bytes[:allowed]
-        try:
-            content = content_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            diagnostics.append({
-                "path": str(path),
-                "message": "binary or non-UTF-8 file skipped",
-            })
-            continue
-        if size > MAX_FILE_BYTES:
-            diagnostics.append({
-                "path": str(path),
-                "message": f"file size limit reached ({MAX_FILE_BYTES} bytes)",
-            })
-        if size > allowed and allowed == MAX_SKILL_BYTES - total_bytes:
-            diagnostics.append({
-                "path": str(path),
-                "message": f"skill size limit reached ({MAX_SKILL_BYTES} bytes)",
-            })
-        record = {
-            "relative_path": relative,
-            "kind": _kind(path),
-            "content": content,
-            "truncated": truncated,
-        }
-        records.append(record)
-        total_bytes += len(content_bytes)
-        if path.suffix.lower() in {".md", ".mdx"}:
-            diagnostics.extend(_markdown_link_diagnostics(path, content, root))
+            allowed = min(
+                size, MAX_FILE_BYTES, available_skill, available_total)
+            truncated = size > allowed
+            if size > MAX_FILE_BYTES:
+                diagnostics.append({
+                    "path": str(path),
+                    "message": f"file size limit reached ({MAX_FILE_BYTES} bytes)",
+                })
+            if size > available_skill and available_skill <= MAX_FILE_BYTES:
+                diagnostics.append({
+                    "path": str(path),
+                    "message": f"skill size limit reached ({MAX_SKILL_BYTES} bytes)",
+                })
+            if size > available_total and available_total <= min(
+                MAX_FILE_BYTES, available_skill
+            ):
+                diagnostics.append({
+                    "path": str(path),
+                    "message": f"scan-wide total byte limit reached ({MAX_TOTAL_BYTES} bytes)",
+                })
+            try:
+                with path.open("rb") as stream:
+                    raw_bytes = stream.read(allowed)
+            except OSError as exc:
+                diagnostics.append({"path": str(path), "message": f"cannot read file: {exc}"})
+                continue
+
+            local_bytes += len(raw_bytes)
+            budget["bytes"] += len(raw_bytes)
+            if b"\x00" in raw_bytes:
+                diagnostics.append({"path": str(path), "message": "binary file skipped"})
+                continue
+            try:
+                content = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                if (
+                    truncated
+                    and exc.reason == "unexpected end of data"
+                    and exc.end == len(raw_bytes)
+                ):
+                    content = raw_bytes[:exc.start].decode("utf-8")
+                else:
+                    diagnostics.append({
+                        "path": str(path),
+                        "message": "binary or non-UTF-8 file skipped",
+                    })
+                    continue
+            record = {
+                "relative_path": relative,
+                "kind": kind,
+                "content": content,
+                "truncated": truncated,
+            }
+            records.append(record)
+            if kind == "markdown":
+                diagnostics.extend(_markdown_link_diagnostics(path, content, root))
+        if stop_walk:
+            break
 
     skill_md = next((record["content"] for record in records
                      if record["relative_path"] == "SKILL.md"), "")
@@ -315,11 +509,28 @@ def collect_skill(skill_dir: Path) -> tuple[dict, list[dict]]:
 
 
 def build_inventory(roots: list[dict], skills: list[dict]) -> dict:
-    """Collect all discovered skill contents into the versioned JSON shape."""
+    """Collect skill contents under scan-wide file and byte budgets."""
     collected = []
     diagnostics = []
+    budget = {"files": 0, "bytes": 0}
     for discovered in skills:
-        skill, skill_diagnostics = collect_skill(Path(discovered["path"]))
+        if budget["files"] >= MAX_TOTAL_FILES or budget["bytes"] >= MAX_TOTAL_BYTES:
+            skill_path = Path(discovered["path"])
+            collected.append({
+                "name": discovered.get("name", skill_path.name),
+                "path": str(skill_path),
+                "frontmatter": None,
+                "description": None,
+                "files": [],
+                "sources": discovered.get("sources", []),
+            })
+            diagnostics.append({
+                "path": str(skill_path),
+                "message": "skill content omitted after scan-wide limit was reached",
+            })
+            continue
+        skill, skill_diagnostics = collect_skill(
+            Path(discovered["path"]), budget=budget)
         skill["sources"] = discovered.get("sources", [])
         collected.append(skill)
         diagnostics.extend(skill_diagnostics)
@@ -349,19 +560,34 @@ def _candidate_terms(skill: dict) -> set[str]:
     return terms
 
 
-def candidate_pairs(skills: list[dict], limit: int = 200) -> list[dict]:
-    """Rank lexical candidates; this is not semantic overlap or probability."""
+def _rank_candidate_pairs(
+    skills: list[dict],
+    limit: int,
+    max_evaluations: int,
+) -> tuple[list[dict], int, int, int]:
+    """Keep only top candidates and stop after a bounded number of pair checks."""
+    limit = max(0, limit)
+    max_evaluations = max(0, max_evaluations)
     ranked = []
+    candidate_count = 0
+    evaluated = 0
     ordered = sorted(skills, key=lambda skill: (
         skill.get("name", "").casefold(), skill.get("path", "")))
     terms = [_candidate_terms(skill) for skill in ordered]
+    total_pairs = len(ordered) * (len(ordered) - 1) // 2
     for left_index, right_index in itertools.combinations(range(len(ordered)), 2):
+        if evaluated >= max_evaluations:
+            break
+        evaluated += 1
         shared = terms[left_index] & terms[right_index]
         if not shared:
             continue
         union = terms[left_index] | terms[right_index]
         score = round(len(shared) / len(union), 4) if union else 0.0
         if score <= 0:
+            continue
+        candidate_count += 1
+        if limit == 0:
             continue
         left, right = ordered[left_index], ordered[right_index]
         ranked.append({
@@ -370,9 +596,20 @@ def candidate_pairs(skills: list[dict], limit: int = 200) -> list[dict]:
             "lexical_score": score,
             "signals": sorted(shared)[:12],
         })
+        if len(ranked) > limit * 2:
+            ranked.sort(key=lambda pair: (
+                -pair["lexical_score"], pair["skill_a"], pair["skill_b"]))
+            del ranked[limit:]
     ranked.sort(key=lambda pair: (
         -pair["lexical_score"], pair["skill_a"], pair["skill_b"]))
-    return ranked[:max(0, limit)]
+    return ranked[:limit], candidate_count, evaluated, total_pairs
+
+
+def candidate_pairs(skills: list[dict], limit: int = 200) -> list[dict]:
+    """Rank lexical candidates; this is not semantic overlap or probability."""
+    ranked, _, _, _ = _rank_candidate_pairs(
+        skills, limit=limit, max_evaluations=MAX_CANDIDATE_EVALUATIONS)
+    return ranked
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -400,25 +637,42 @@ def main(argv: list[str] | None = None) -> int:
     inventory["diagnostics"].sort(
         key=lambda item: (item.get("path", ""), item.get("message", "")))
 
-    all_candidates = candidate_pairs(inventory["skills"], limit=10**9)
-    inventory["candidate_pairs"] = all_candidates[:MAX_CANDIDATE_PAIRS]
-    omitted = len(all_candidates) - len(inventory["candidate_pairs"])
+    candidates, candidate_count, evaluated, total_pairs = _rank_candidate_pairs(
+        inventory["skills"],
+        limit=MAX_CANDIDATE_PAIRS,
+        max_evaluations=MAX_CANDIDATE_EVALUATIONS,
+    )
+    inventory["candidate_pairs"] = candidates
+    omitted = candidate_count - len(candidates)
     if omitted:
         inventory["diagnostics"].append({
             "path": "",
             "message": f"{omitted} candidate pairs omitted by the {MAX_CANDIDATE_PAIRS}-pair limit",
         })
+    if evaluated < total_pairs:
+        inventory["diagnostics"].append({
+            "path": "",
+            "message": (
+                f"candidate evaluation limit reached after {evaluated} of "
+                f"{total_pairs} possible pairs; unevaluated pairs may contain "
+                "additional candidates"
+            ),
+        })
 
     payload = json.dumps(inventory, ensure_ascii=False, indent=2) + "\n"
     if args.output:
         output = args.output.expanduser().resolve(strict=False)
-        if output.exists() and not args.force:
+        try:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            if args.force:
+                output.write_text(payload, encoding="utf-8")
+            else:
+                with output.open("x", encoding="utf-8") as stream:
+                    stream.write(payload)
+        except FileExistsError:
             print(f"error: output already exists: {output} (use --force to replace)",
                   file=sys.stderr)
             return 1
-        try:
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(payload, encoding="utf-8")
         except OSError as exc:
             print(f"error: cannot write output {output}: {exc}", file=sys.stderr)
             return 1
