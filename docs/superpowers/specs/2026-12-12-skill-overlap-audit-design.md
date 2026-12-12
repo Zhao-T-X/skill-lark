@@ -1,7 +1,7 @@
 # skill-overlap-audit Skill 设计文档
 
 - 日期：2026-12-12
-- 状态：待需求方审批；审批前不实现
+- 状态：已按需求方要求改为**纯规则版**（仅保留步骤说明，删除脚本、测试与 references）；下文保留最初的设计依据
 - 仓库：skill-lark
 - 拟新增目录：`skills/skill-overlap-audit/`
 

@@ -103,13 +103,7 @@ skill-lark/
 │   │   └── agents/
 │   │       └── openai.yaml       # Codex UI 元数据
 │   └── skill-overlap-audit/
-│       ├── SKILL.md              # 审计工作流与运行记录授权边界
-│       ├── references/
-│       │   ├── report-format.md  # 报告结构与证据要求
-│       │   └── scoring-rubric.md # 评分维度、等级与置信度
-│       ├── scripts/
-│       │   ├── inventory.py      # 只读盘点与候选筛选（stdlib Python）
-│       │   └── test_inventory.py # 发现与文件收集集成测试
+│       ├── SKILL.md              # 审计步骤：发现、读取、评分、报告、日志授权
 │       └── agents/
 │           └── openai.yaml       # Codex UI 元数据
 ```
