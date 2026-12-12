@@ -58,6 +58,11 @@ def valid_req_name(name: str) -> bool:
     return ".." not in name
 
 
+def valid_service_name(name: str) -> bool:
+    """Service names also become path components (worktree + quarantine dirs)."""
+    return valid_req_name(name)
+
+
 def render_branch(template: str, req: str) -> str:
     if "{req}" not in template:
         raise ValueError(f"branch template must contain {{req}}: {template!r}")
@@ -169,6 +174,14 @@ def cmd_init(args) -> int:
         print(f"error: invalid branch template {args.branch_template!r} "
               "(must contain {req} and be a valid git ref)", file=sys.stderr)
         return 1
+    code_roots = []
+    for cr in args.code_root:
+        path = Path(cr).expanduser().absolute()
+        if not path.is_dir():
+            print(f"error: code root is not an existing directory: {path}",
+                  file=sys.stderr)
+            return 1
+        code_roots.append(path)
     root = Path(args.workspace_root).expanduser().absolute()
     existing = git_config_get(GIT_CONFIG_KEY)
     if (existing and not args.force and Path(existing) != root
@@ -184,13 +197,21 @@ def cmd_init(args) -> int:
 
     repos = {}
     collisions = []
-    for code_root in args.code_root:
-        for repo in scan_code_root(Path(code_root).expanduser().absolute()):
+    invalid_names = []
+    for code_root in code_roots:
+        for repo in scan_code_root(code_root):
             name = repo.name
-            if name in repos and repos[name] != repo:
+            if not valid_service_name(name):
+                invalid_names.append((name, repo))
+            elif name in repos and repos[name] != repo:
                 collisions.append((name, repos[name], repo))
             else:
                 repos[name] = repo
+    if invalid_names:
+        for name, repo in invalid_names:
+            print(f"error: invalid service name {name!r}: {repo} "
+                  "(register manually with a unique name)", file=sys.stderr)
+        return 1
     if collisions:
         for name, first, second in collisions:
             print(f"error: duplicate service name {name!r}: {first} and {second}",
@@ -205,6 +226,11 @@ def cmd_init(args) -> int:
     for name, repo in repos.items():
         insert_service(conn, name, repo)
     conn.close()
+    if not repos:
+        print(f"warning: no git repos found under "
+              f"{', '.join(str(c) for c in code_roots)}; "
+              "register repos with 'mwt.py register --name <n> --path <p>'",
+              file=sys.stderr)
     return 0
 
 
@@ -225,15 +251,30 @@ def resolve_root(root_arg) -> Path:
 
 
 def cmd_register(args) -> int:
+    name = args.name
+    if not valid_service_name(name):
+        print(f"error: invalid service name {name!r} (use english/digits, "
+              "no path separators)", file=sys.stderr)
+        return 1
     path = Path(args.path).expanduser().absolute()
     if not repo_exists(path):
         print(f"error: not a git repo: {path}", file=sys.stderr)
         return 1
-    root = resolve_root(None)
+    try:
+        root = resolve_root(None)
+    except LookupError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     conn = open_db(root)
-    name = args.name
     if conn.execute("SELECT 1 FROM services WHERE name=?", (name,)).fetchone():
         print(f"error: service name already registered: {name}", file=sys.stderr)
+        conn.close()
+        return 1
+    owner = conn.execute(
+        "SELECT name FROM services WHERE path=?", (str(path),)).fetchone()
+    if owner:
+        print(f"error: path already registered as {owner['name']}: {path}",
+              file=sys.stderr)
         conn.close()
         return 1
     insert_service(conn, name, path)
@@ -243,7 +284,11 @@ def cmd_register(args) -> int:
 
 
 def cmd_list(args) -> int:
-    root = resolve_root(None)
+    try:
+        root = resolve_root(None)
+    except LookupError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     conn = open_db(root)
     for name, path, branch in conn.execute(
             "SELECT name, path, default_branch FROM services ORDER BY name"):
@@ -446,6 +491,12 @@ def cmd_archive(args) -> int:
             for rel_path in untracked_files(wt):
                 src = wt / rel_path
                 dst = quarantine / rel_path
+                if dst.exists():
+                    stem, suffix = dst.stem, dst.suffix
+                    i = 1
+                    while (dst.parent / f"{stem}.{i}{suffix}").exists():
+                        i += 1
+                    dst = dst.parent / f"{stem}.{i}{suffix}"
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(src), str(dst))
                 print(f"quarantined: {svc}\t{rel_path} -> {dst}")
@@ -511,7 +562,13 @@ def cmd_restore(args) -> int:
         "SELECT r.service_id, r.branch, r.worktree_path, s.name AS svc_name, "
         "s.path AS repo_path FROM relations r "
         "JOIN services s ON s.id = r.service_id "
-        "WHERE r.request_id = ?", (req_db["id"],)).fetchall()
+        "WHERE r.request_id = ? AND r.removed_at IS NOT NULL",
+        (req_db["id"],)).fetchall()
+    if not relations:
+        print(f"error: nothing to restore for {args.req!r}: "
+              "no archived relations", file=sys.stderr)
+        conn.close()
+        return 1
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     failures = 0
     restored = 0

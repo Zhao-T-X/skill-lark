@@ -243,6 +243,25 @@ class InitHappyPathTest(InitTest):
         self.assertIn(str(self.r2 / "api"), r.stderr)
         self.assertFalse(mwt.db_path(self.ws).exists())
 
+    def test_nonexistent_code_root_refused_before_config(self):
+        ghost = self.tmp / "ghost-root"
+        r = self.run_mwt(["init", "--workspace-root", self.ws,
+                          "--code-root", ghost,
+                          "--branch-template", "feat/{req}"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(str(ghost), r.stderr)
+        self.assertIsNone(git_global_config(mwt.GIT_CONFIG_KEY, self.cfg))
+        self.assertFalse(mwt.db_path(self.ws).exists())
+
+    def test_zero_repos_warns(self):
+        empty = self.tmp / "empty-root"
+        empty.mkdir()
+        r = self.run_mwt(["init", "--workspace-root", self.ws,
+                          "--code-root", empty,
+                          "--branch-template", "feat/{req}"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no git repos", r.stderr)
+
 
 class RegisterListTest(InitTest):
     def test_register_round_trips(self):
@@ -263,6 +282,31 @@ class RegisterListTest(InitTest):
         self.assertFalse(
             mwt.open_db(self.ws).execute(
                 "SELECT 1 FROM services WHERE name='nope'").fetchone())
+
+    def test_register_duplicate_path_refused(self):
+        self.run_mwt(self.init_args())
+        r = self.run_mwt(["register", "--name", "other", "--path", self.api])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("api", r.stderr)  # already registered as api
+        self.assertFalse(
+            mwt.open_db(self.ws).execute(
+                "SELECT 1 FROM services WHERE name='other'").fetchone())
+
+    def test_register_rejects_unsafe_name(self):
+        self.run_mwt(self.init_args())
+        other = make_repo(self.tmp / "r2", "other")
+        for name in ("a/b", "../escape"):
+            r = self.run_mwt(["register", "--name", name, "--path", other])
+            self.assertNotEqual(r.returncode, 0, name)
+        self.assertFalse(
+            mwt.open_db(self.ws).execute(
+                "SELECT 1 FROM services WHERE name='escape'").fetchone())
+
+    def test_list_uninitialized_clean_error(self):
+        r = run_mwt(["list"], cfg=self.cfg)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("init", r.stderr)
+        self.assertNotIn("Traceback", r.stderr + r.stdout)
 
     def test_register_duplicate_name_fails(self):
         self.run_mwt(self.init_args())
@@ -479,6 +523,28 @@ class ArchiveTest(StartTest):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(notes.read_text(), "design notes\n")
 
+    def test_e_force_quarantine_never_overwrites_previous_backup(self):
+        self.run_mwt(self.init_args())
+        self.assertEqual(self.start().returncode, 0)
+        wt = self.ws / self.REQ / "api"
+        (wt / "notes.txt").write_text("round1\n")
+        self.assertEqual(self.archive(force=True).returncode, 0)
+        self.assertEqual(
+            (self.ws / self.REQ / "untracked-api" / "notes.txt").read_text(),
+            "round1\n")
+        # restore, re-create the same file, archive again
+        self.assertEqual(self.run_mwt(["restore", self.REQ]).returncode, 0)
+        wt = self.ws / self.REQ / "api"
+        (wt / "notes.txt").write_text("round2\n")
+        r = self.archive(force=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        q = self.ws / self.REQ / "untracked-api"
+        self.assertEqual((q / "notes.txt").read_text(), "round1\n")  # untouched
+        backup2 = list(q.glob("notes*.*"))
+        self.assertEqual(len(backup2), 2, backup2)
+        contents = sorted(p.read_text() for p in backup2)
+        self.assertEqual(contents, ["round1\n", "round2\n"])
+
 
 class RestoreStatusTest(StartTest):
     def archive(self):
@@ -524,6 +590,27 @@ class RestoreStatusTest(StartTest):
         self.assertEqual(self.start().returncode, 0)
         r = self.run_mwt(["restore", self.REQ])
         self.assertNotEqual(r.returncode, 0)
+
+    def test_e_restore_resumes_after_partial(self):
+        self.run_mwt(self.init_args())
+        self.assertEqual(self.start().returncode, 0)
+        self.assertEqual(self.archive().returncode, 0)
+        occupied = self.ws / self.REQ / "api"
+        occupied.mkdir(parents=True)
+        (occupied / "u.txt").write_text("x\n")
+        r1 = self.run_mwt(["restore", self.REQ])
+        self.assertNotEqual(r1.returncode, 0)
+        (occupied / "u.txt").unlink()
+        occupied.rmdir()
+        r2 = self.run_mwt(["restore", self.REQ])
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assert_is_worktree(self.ws / self.REQ / "api")
+        self.assert_is_worktree(self.ws / self.REQ / "web")
+        conn = mwt.open_db(self.ws)
+        self.assertEqual(conn.execute(
+            "SELECT status FROM requests WHERE name=?", (self.REQ,)
+        ).fetchone()[0], "active")
+        conn.close()
 
     def test_d_status_overview_and_detail(self):
         self.run_mwt(self.init_args())
