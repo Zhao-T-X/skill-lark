@@ -1,0 +1,3 @@
+interface:
+  display_name: "Skill Overlap Audit"
+  short_description: "Find overlapping and conflicting Agent Skills"
