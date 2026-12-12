@@ -1,6 +1,8 @@
 import contextlib
 import io
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -350,6 +352,92 @@ class CandidateAndCliTest(unittest.TestCase):
         self.assertEqual(result, 0)
         parsed = json.loads(output_path.read_text())
         self.assertEqual(len(parsed["skills"]), 1)
+
+    def test_end_to_end_inventory_covers_sources_and_does_not_execute_or_write(self):
+        personal_root = self.home / ".agents" / "skills"
+        project_root = self.cwd / ".claude" / "skills"
+        extra_root = self.base / "extra-skills"
+        personal_root.mkdir(parents=True)
+        project_root.mkdir(parents=True)
+        extra_root.mkdir()
+
+        writer = personal_root / "doc-writer"
+        writer.mkdir()
+        (writer / "SKILL.md").write_text(
+            "---\nname: doc-writer\n"
+            "description: Use when writing user-facing technical documentation.\n"
+            "---\n"
+            "[guide](references/guide.md)\n"
+        )
+        (writer / "references").mkdir()
+        (writer / "references" / "guide.md").write_text("Write with evidence.\n")
+        marker = self.base / "script-ran"
+        (writer / "scripts").mkdir()
+        (writer / "scripts" / "side-effect.py").write_text(
+            f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
+        )
+
+        report = project_root / "report-writer"
+        report.mkdir()
+        (report / "SKILL.md").write_text(
+            "---\nname: report-writer\n"
+            "description: Use when writing reports or technical documentation.\n"
+            "---\n"
+        )
+        api = extra_root / "api-reference"
+        api.mkdir()
+        (api / "SKILL.md").write_text(
+            "---\nname: api-reference\n"
+            "description: Use when documenting public APIs.\n"
+            "---\n"
+        )
+        before = {
+            str(path.relative_to(self.base))
+            for path in self.base.rglob("*")
+            if path.is_file()
+        }
+        output_path = self.base / "inventory.json"
+        script = Path(__file__).resolve().with_name("inventory.py")
+
+        result = subprocess.run(
+            [
+                sys.executable, str(script),
+                "--home", str(self.home),
+                "--cwd", str(self.cwd),
+                "--root", str(extra_root),
+                "--output", str(output_path),
+            ],
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(marker.exists())
+        payload = json.loads(output_path.read_text())
+        by_name = {skill["name"]: skill for skill in payload["skills"]}
+        self.assertEqual(set(by_name), {"doc-writer", "report-writer", "api-reference"})
+        self.assertIn(
+            {"path": str(writer.resolve()), "scope": "user"},
+            by_name["doc-writer"]["sources"],
+        )
+        self.assertIn(
+            "references/guide.md",
+            {file["relative_path"] for file in by_name["doc-writer"]["files"]},
+        )
+        self.assertTrue(any(
+            {pair["skill_a"], pair["skill_b"]}
+            == {by_name["doc-writer"]["path"], by_name["report-writer"]["path"]}
+            for pair in payload["candidate_pairs"]
+        ))
+        self.assertEqual(payload["diagnostics"], [])
+        after = {
+            str(path.relative_to(self.base))
+            for path in self.base.rglob("*")
+            if path.is_file()
+        }
+        self.assertEqual(after - before, {"inventory.json"})
+        self.assertEqual(before - after, set())
 
 
 if __name__ == "__main__":
