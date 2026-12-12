@@ -11,6 +11,10 @@ One requirement that touches several repos gets one workspace: a directory holdi
 
 All state operations go through the CLI at `scripts/mwt.py` (run it with `python3 <skill-dir>/scripts/mwt.py ...`). Never hand-craft `git worktree` or sqlite commands to work around it; if the CLI errors, surface the message verbatim to the user instead of improvising a fix.
 
+## Scope vs. other worktree skills
+
+This skill owns **multi-repo requirement workspaces**: one requirement directory, one branch and worktree per involved service, all recorded in the sqlite database. For isolating a single repo's implementation work (one branch, one temporary workspace), use the `using-git-worktrees` skill instead. When both could apply, this skill takes precedence for requirements that span multiple services — do not also create a separate `.worktrees/` checkout for the same work.
+
 ## Step 1 — Initialization check
 
 Run `git config --global multi-worktree.root`.
