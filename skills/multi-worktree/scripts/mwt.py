@@ -90,6 +90,30 @@ def probe_default_branch(repo: Path) -> str:
         return "main"
 
 
+def scan_code_root(root: Path) -> list:
+    """Repos directly under root: dirs containing .git. Does not descend
+    into a discovered repo, .git, or node_modules."""
+    found = []
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            children = sorted(current.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if not child.is_dir():
+                continue
+            name = child.name
+            if name == ".git" or name == "node_modules":
+                continue
+            if (child / ".git").exists():
+                found.append(child)
+            else:
+                stack.append(child)
+    return sorted(found)
+
+
 def get_config(conn: sqlite3.Connection, key: str):
     row = conn.execute("SELECT value FROM config WHERE key = ?", (key,)).fetchone()
     return row[0] if row else None

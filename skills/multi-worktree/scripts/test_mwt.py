@@ -130,6 +130,17 @@ class ProbeDefaultBranchTest(TempRootTestCase):
         self.assertEqual(mwt.probe_default_branch(repo), "prod")
 
 
+class ScanCodeRootTest(TempRootTestCase):
+    def test_finds_repos_no_descend(self):
+        a = make_repo(self.tmp, "a")
+        (self.tmp / "b").mkdir()
+        c = make_repo(self.tmp / "b", "c")
+        make_repo(a, "vendor")            # inside repo a: must be skipped
+        (self.tmp / "d" / "node_modules").mkdir(parents=True)
+        make_repo(self.tmp / "d" / "node_modules", "e")  # skipped
+        self.assertEqual(mwt.scan_code_root(self.tmp), [a, c])
+
+
 class MakeRepoTest(TempRootTestCase):
     def test_repo_has_git_dir_and_commit(self):
         repo = make_repo(self.tmp, "api")
