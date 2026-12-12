@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -139,6 +140,107 @@ class ScanCodeRootTest(TempRootTestCase):
         (self.tmp / "d" / "node_modules").mkdir(parents=True)
         make_repo(self.tmp / "d" / "node_modules", "e")  # skipped
         self.assertEqual(mwt.scan_code_root(self.tmp), [a, c])
+
+
+MWT = Path(__file__).parent / "mwt.py"
+
+
+def run_mwt(argv, cfg: str):
+    """Run the CLI as a subprocess with an isolated global git config."""
+    env = os.environ.copy()
+    env["GIT_CONFIG_GLOBAL"] = cfg
+    env["GIT_AUTHOR_NAME"] = "t"
+    env["GIT_AUTHOR_EMAIL"] = "t@example.com"
+    env["GIT_COMMITTER_NAME"] = "t"
+    env["GIT_COMMITTER_EMAIL"] = "t@example.com"
+    return subprocess.run(
+        [sys.executable, str(MWT)] + [str(a) for a in argv],
+        capture_output=True, text=True, env=env)
+
+
+def git_global_config(key: str, cfg: str):
+    env = os.environ.copy()
+    env["GIT_CONFIG_GLOBAL"] = cfg
+    r = subprocess.run(["git", "config", "--global", "--get", key],
+                       capture_output=True, text=True, env=env)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+class InitTest(TempRootTestCase):
+    def setUp(self):
+        super().setUp()
+        self.cfg = tempfile.mkstemp(prefix="mwt-gitconfig-")[1]
+        self.ws = self.tmp / "ws"
+        self.api = make_repo(self.tmp, "api")
+        self.r2 = self.tmp / "r2"
+        self.r2.mkdir()
+        self.web = make_repo(self.r2, "web")
+
+    def run_mwt(self, argv):
+        return run_mwt(argv, cfg=self.cfg)
+
+    def init_args(self, ws=None):
+        return ["init", "--workspace-root", ws or self.ws,
+                "--code-root", self.tmp, "--code-root", self.r2,
+                "--branch-template", "feat/{req}"]
+
+
+class InitHappyPathTest(InitTest):
+    def test_registers_services_and_writes_config(self):
+        r = self.run_mwt(self.init_args())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        conn = mwt.open_db(self.ws)
+        svc = dict((n, p) for n, p in conn.execute("SELECT name, path FROM services"))
+        self.assertEqual(svc, {"api": str(self.api), "web": str(self.web)})
+        for name, repo in (("api", self.api), ("web", self.web)):
+            expected = subprocess.run(
+                ["git", "-C", str(repo), "symbolic-ref", "--short", "HEAD"],
+                capture_output=True, text=True).stdout.strip()
+            row = conn.execute(
+                "SELECT default_branch FROM services WHERE name=?", (name,)).fetchone()
+            self.assertEqual(row[0], expected)
+        cfg = conn.execute(
+            "SELECT value FROM config WHERE key='branch_template'").fetchone()
+        self.assertEqual(cfg[0], "feat/{req}")
+        conn.close()
+        self.assertEqual(git_global_config(mwt.GIT_CONFIG_KEY, self.cfg), str(self.ws))
+
+    def test_template_without_placeholder_fails(self):
+        ws = self.tmp / "ws2"
+        r = self.run_mwt(["init", "--workspace-root", ws,
+                          "--code-root", self.tmp,
+                          "--branch-template", "feat"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(mwt.db_path(ws).exists())
+
+    def test_rerun_does_not_duplicate(self):
+        self.run_mwt(self.init_args())
+        r = self.run_mwt(self.init_args())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        conn = mwt.open_db(self.ws)
+        count = conn.execute("SELECT count(*) FROM services").fetchone()[0]
+        self.assertEqual(count, 2)
+
+    def test_existing_populated_db_elsewhere_refused(self):
+        self.run_mwt(self.init_args())
+        ws2 = self.tmp / "ws-other"
+        r = self.run_mwt(["init", "--workspace-root", ws2,
+                          "--code-root", self.tmp,
+                          "--branch-template", "feat/{req}"])
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        r = self.run_mwt(["init", "--workspace-root", ws2,
+                          "--code-root", self.tmp,
+                          "--branch-template", "feat/{req}", "--force"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(git_global_config(mwt.GIT_CONFIG_KEY, self.cfg), str(ws2))
+
+    def test_name_collision_refused(self):
+        make_repo(self.r2, "api")  # second repo named api under r2
+        r = self.run_mwt(self.init_args())
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(str(self.api), r.stderr)
+        self.assertIn(str(self.r2 / "api"), r.stderr)
+        self.assertFalse(mwt.db_path(self.ws).exists())
 
 
 class MakeRepoTest(TempRootTestCase):

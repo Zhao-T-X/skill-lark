@@ -11,6 +11,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 DB_NAME = ".multi-worktree.db"
@@ -126,24 +127,108 @@ def set_config(conn: sqlite3.Connection, key: str, value: str) -> None:
     conn.commit()
 
 
+def git_config_get(key: str):
+    try:
+        out = subprocess.run(
+            ["git", "config", "--global", "--get", key],
+            check=True, capture_output=True, text=True).stdout
+        return out.strip() or None
+    except subprocess.CalledProcessError:
+        return None
+
+
+def insert_service(conn: sqlite3.Connection, name: str, path: Path) -> None:
+    conn.execute(
+        "INSERT OR IGNORE INTO services(name, path, default_branch, registered_at) "
+        "VALUES(?, ?, ?, ?)",
+        (name, str(path), probe_default_branch(path),
+         datetime.now(timezone.utc).isoformat(timespec="seconds")))
+    conn.commit()
+
+
+def populated_db_exists(root: Path) -> bool:
+    db = db_path(root)
+    if not db.exists():
+        return False
+    try:
+        conn = sqlite3.connect(db)
+        total = conn.execute(
+            "SELECT (SELECT count(*) FROM services) + (SELECT count(*) FROM requests)"
+        ).fetchone()[0]
+        return total > 0
+    except sqlite3.DatabaseError:
+        return False
+    finally:
+        conn.close()
+
+
+def cmd_init(args) -> int:
+    if not valid_branch_name(args.branch_template):
+        print(f"error: invalid branch template {args.branch_template!r} "
+              "(must contain {req} and be a valid git ref)", file=sys.stderr)
+        return 1
+    root = Path(args.workspace_root).expanduser().absolute()
+    existing = git_config_get(GIT_CONFIG_KEY)
+    if (existing and not args.force and Path(existing) != root
+            and populated_db_exists(Path(existing))):
+        print(f"error: git config {GIT_CONFIG_KEY} already points at a populated "
+              f"database in {existing}\n"
+              "use --force to re-point the config at a new workspace root "
+              "(the old database is kept but abandoned)", file=sys.stderr)
+        return 1
+    root.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "config", "--global", GIT_CONFIG_KEY, str(root)], check=True)
+
+    repos = {}
+    collisions = []
+    for code_root in args.code_root:
+        for repo in scan_code_root(Path(code_root).expanduser().absolute()):
+            name = repo.name
+            if name in repos and repos[name] != repo:
+                collisions.append((name, repos[name], repo))
+            else:
+                repos[name] = repo
+    if collisions:
+        for name, first, second in collisions:
+            print(f"error: duplicate service name {name!r}: {first} and {second}",
+                  file=sys.stderr)
+        print("register colliding repos manually with unique names:\n"
+              "  mwt.py register --name <unique> --path <repo-path>\n"
+              "then re-run init with code roots excluding them", file=sys.stderr)
+        return 1
+
+    conn = open_db(root)
+    set_config(conn, "branch_template", args.branch_template)
+    for name, repo in repos.items():
+        insert_service(conn, name, repo)
+    conn.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mwt", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("init")
-    sub.add_parser("register")
-    sub.add_parser("list", aliases=["ls"])
-    sub.add_parser("start")
-    sub.add_parser("archive")
-    sub.add_parser("restore")
-    sub.add_parser("status")
+
+    p = sub.add_parser("init")
+    p.add_argument("--workspace-root", required=True)
+    p.add_argument("--code-root", action="append", required=True)
+    p.add_argument("--branch-template", required=True)
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_init)
+
+    for name in ("register", "list", "start", "archive", "restore", "status"):
+        sub.add_parser(name)
     return parser
 
 
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    raise SystemExit(f"not implemented: {args.command}")
+    if not hasattr(args, "func"):
+        raise SystemExit(f"not implemented: {args.command}")
+    return args.func(args)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
