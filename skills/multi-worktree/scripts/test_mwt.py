@@ -1,6 +1,7 @@
 """Integration tests for the multi-worktree CLI (mwt.py)."""
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -241,6 +242,43 @@ class InitHappyPathTest(InitTest):
         self.assertIn(str(self.api), r.stderr)
         self.assertIn(str(self.r2 / "api"), r.stderr)
         self.assertFalse(mwt.db_path(self.ws).exists())
+
+
+class RegisterListTest(InitTest):
+    def test_register_round_trips(self):
+        self.run_mwt(self.init_args())
+        extra = make_repo(self.tmp / "r2", "billing")
+        r = self.run_mwt(["register", "--name", "billing", "--path", extra])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        conn = mwt.open_db(self.ws)
+        row = conn.execute(
+            "SELECT path, default_branch FROM services WHERE name='billing'"
+        ).fetchone()
+        self.assertEqual(row[0], str(extra))
+
+    def test_register_bad_path_fails(self):
+        self.run_mwt(self.init_args())
+        r = self.run_mwt(["register", "--name", "nope", "--path", self.tmp / "ghost"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(
+            mwt.open_db(self.ws).execute(
+                "SELECT 1 FROM services WHERE name='nope'").fetchone())
+
+    def test_register_duplicate_name_fails(self):
+        self.run_mwt(self.init_args())
+        other = make_repo(self.tmp / "r2", "other-api")
+        r = self.run_mwt(["register", "--name", "api", "--path", other])
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_list_shows_yes_and_missing(self):
+        self.run_mwt(self.init_args())
+        r = self.run_mwt(["list"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"api\t{self.api}", r.stdout)
+        self.assertIn("yes", r.stdout)
+        shutil.rmtree(self.api)
+        r = self.run_mwt(["list"])
+        self.assertIn("missing", r.stdout)
 
 
 class MakeRepoTest(TempRootTestCase):

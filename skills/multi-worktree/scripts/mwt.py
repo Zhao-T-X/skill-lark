@@ -206,6 +206,51 @@ def cmd_init(args) -> int:
     return 0
 
 
+def repo_exists(path: Path) -> bool:
+    return path.is_dir() and (path / ".git").exists()
+
+
+def resolve_root(root_arg) -> Path:
+    """Workspace root from arg or git config; error message on None."""
+    if root_arg:
+        return Path(root_arg).expanduser().absolute()
+    existing = git_config_get(GIT_CONFIG_KEY)
+    if not existing:
+        raise LookupError(
+            f"workspace root not configured; run init first "
+            f"(or set git config {GIT_CONFIG_KEY})")
+    return Path(existing).expanduser().absolute()
+
+
+def cmd_register(args) -> int:
+    path = Path(args.path).expanduser().absolute()
+    if not repo_exists(path):
+        print(f"error: not a git repo: {path}", file=sys.stderr)
+        return 1
+    root = resolve_root(None)
+    conn = open_db(root)
+    name = args.name
+    if conn.execute("SELECT 1 FROM services WHERE name=?", (name,)).fetchone():
+        print(f"error: service name already registered: {name}", file=sys.stderr)
+        conn.close()
+        return 1
+    insert_service(conn, name, path)
+    conn.close()
+    print(f"registered: {name}\t{path}")
+    return 0
+
+
+def cmd_list(args) -> int:
+    root = resolve_root(None)
+    conn = open_db(root)
+    for name, path, branch in conn.execute(
+            "SELECT name, path, default_branch FROM services ORDER BY name"):
+        exists = "yes" if repo_exists(Path(path)) else "missing"
+        print(f"{name}\t{path}\t{branch}\t{exists}")
+    conn.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mwt", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -217,7 +262,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true")
     p.set_defaults(func=cmd_init)
 
-    for name in ("register", "list", "start", "archive", "restore", "status"):
+    p = sub.add_parser("register")
+    p.add_argument("--name", required=True)
+    p.add_argument("--path", required=True)
+    p.set_defaults(func=cmd_register)
+
+    p = sub.add_parser("list")
+    p.set_defaults(func=cmd_list)
+
+    for name in ("start", "archive", "restore", "status"):
         sub.add_parser(name)
     return parser
 
