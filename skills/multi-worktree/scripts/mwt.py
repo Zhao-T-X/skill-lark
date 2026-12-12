@@ -41,6 +41,7 @@ def db_path(root: Path) -> Path:
 
 def open_db(root: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path(root))
+    conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
     conn.commit()
     return conn
@@ -251,6 +252,144 @@ def cmd_list(args) -> int:
     return 0
 
 
+class MwtError(Exception):
+    """User-facing CLI error: printed to stderr, exit 1."""
+
+
+def branch_exists(repo: Path, branch: str) -> bool:
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
+         f"refs/heads/{branch}"],
+        capture_output=True).returncode == 0
+
+
+def ensure_worktree(root: Path, conn: sqlite3.Connection, req_row: dict,
+                    service_row: dict, branch: str):
+    """Reconcile one service for one request; returns (branch, path).
+
+    Creates the worktree when this request has no relation row yet; reuses
+    the recorded worktree otherwise. Raises MwtError on unowned conflicts.
+    """
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    req_name = req_row["name"]
+    svc_id = service_row["id"]
+    svc_name = service_row["name"]
+    repo = Path(service_row["path"])
+    path = root / req_name / svc_name
+    rel = conn.execute(
+        "SELECT branch, worktree_path, removed_at FROM relations "
+        "WHERE request_id = ? AND service_id = ?",
+        (req_row["id"], svc_id)).fetchone()
+    if rel is None:
+        if path.exists():
+            raise MwtError(
+                f"worktree path exists but is not registered for this "
+                f"request: {path}")
+        if branch_exists(repo, branch):
+            raise MwtError(
+                f"branch {branch!r} already exists in {repo} but is not "
+                f"registered to this request; refusing to reuse it")
+        base = probe_default_branch(repo)
+        try:
+            subprocess.run(
+                ["git", "-C", str(repo), "worktree", "add", "-b", branch,
+                 str(path), base],
+                check=True, capture_output=True, text=True)
+        except subprocess.CalledProcessError as e:
+            raise MwtError(f"worktree add failed for {svc_name}: {e.stderr.strip()}")
+        conn.execute(
+            "INSERT INTO relations(request_id, service_id, branch, "
+            "worktree_path, created_at) VALUES(?, ?, ?, ?, ?)",
+            (req_row["id"], svc_id, branch, str(path), now))
+    elif Path(rel["worktree_path"]).exists():
+        path = Path(rel["worktree_path"])
+        branch = rel["branch"]
+    else:
+        path = Path(rel["worktree_path"])
+        branch = rel["branch"]
+        try:
+            subprocess.run(
+                ["git", "-C", str(repo), "worktree", "add", str(path), branch],
+                check=True, capture_output=True, text=True)
+        except subprocess.CalledProcessError as e:
+            raise MwtError(f"worktree add failed for {svc_name}: {e.stderr.strip()}")
+    conn.commit()
+    return branch, str(path)
+
+
+def cmd_start(args) -> int:
+    req = args.req
+    if not valid_req_name(req):
+        print(f"error: invalid requirement name {req!r} (use english/digits, "
+              "no path separators)", file=sys.stderr)
+        return 1
+    try:
+        root = resolve_root(None)
+    except LookupError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    conn = open_db(root)
+    req_db = conn.execute(
+        "SELECT id, status FROM requests WHERE name=?", (req,)).fetchone()
+    if req_db and req_db["status"] == "archived":
+        print(f"error: request {req!r} is archived; use 'mwt.py restore {req}'",
+              file=sys.stderr)
+        conn.close()
+        return 1
+    wanted = [s.strip() for s in args.services.split(",") if s.strip()]
+    if not wanted:
+        print("error: --services must name at least one service", file=sys.stderr)
+        conn.close()
+        return 1
+    known = {row["name"]: dict(row) for row in conn.execute(
+        "SELECT id, name, path, default_branch FROM services")}
+    unknown = [s for s in wanted if s not in known]
+    if unknown:
+        print(f"error: unknown service(s): {', '.join(unknown)}\n"
+              f"known: {', '.join(sorted(known)) or '(none)'}\n"
+              "register with: mwt.py register --name <name> --path <repo>",
+              file=sys.stderr)
+        conn.close()
+        return 1
+    template = get_config(conn, "branch_template")
+    if not template:
+        print("error: branch template not configured; run init first",
+              file=sys.stderr)
+        conn.close()
+        return 1
+    try:
+        branch = render_branch(template, req)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        conn.close()
+        return 1
+
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if req_db is None:
+        conn.execute(
+            "INSERT INTO requests(name, status, created_at) "
+            "VALUES(?, 'active', ?)", (req, now))
+    req_id = conn.execute(
+        "SELECT id FROM requests WHERE name=?", (req,)).fetchone()[0]
+    req_row = {"id": req_id, "name": req}
+    conn.commit()
+
+    req_dir = root / req
+    req_dir.mkdir(parents=True, exist_ok=True)
+    failures = 0
+    for name in wanted:
+        try:
+            svc_branch, path = ensure_worktree(
+                root, conn, req_row, known[name], branch)
+            print(f"{name}\t{svc_branch}\t{path}")
+        except MwtError as e:
+            print(f"error: {e}", file=sys.stderr)
+            failures += 1
+    conn.close()
+    print(f"request dir: {req_dir}")
+    return 1 if failures else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mwt", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -270,7 +409,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("list")
     p.set_defaults(func=cmd_list)
 
-    for name in ("start", "archive", "restore", "status"):
+    p = sub.add_parser("start")
+    p.add_argument("req")
+    p.add_argument("--services", required=True)
+    p.set_defaults(func=cmd_start)
+
+    for name in ("archive", "restore", "status"):
         sub.add_parser(name)
     return parser
 

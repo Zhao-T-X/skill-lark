@@ -281,6 +281,69 @@ class RegisterListTest(InitTest):
         self.assertIn("missing", r.stdout)
 
 
+class StartTest(InitTest):
+    REQ = "20261212-order-refund"
+
+    def start(self, req=None, services="api,web"):
+        args = ["start", req or self.REQ, "--services", services]
+        return self.run_mwt(args)
+
+    def assert_is_worktree(self, path):
+        out = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True, text=True)
+        self.assertEqual(out.stdout.strip(), "true", path)
+
+    def test_start_creates_worktrees_branches_and_rows(self):
+        self.run_mwt(self.init_args())
+        r = self.start()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        wt_api = self.ws / self.REQ / "api"
+        wt_web = self.ws / self.REQ / "web"
+        self.assertTrue(wt_api.is_dir())
+        self.assertTrue(wt_web.is_dir())
+        self.assert_is_worktree(wt_api)
+        self.assert_is_worktree(wt_web)
+        for repo in (self.api, self.web):
+            out = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "--verify",
+                 f"feat/{self.REQ}"], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+        conn = mwt.open_db(self.ws)
+        req_row = conn.execute(
+            "SELECT status FROM requests WHERE name=?", (self.REQ,)).fetchone()
+        self.assertEqual(req_row[0], "active")
+        rows = conn.execute(
+            "SELECT s.name, r.branch, r.worktree_path FROM relations r "
+            "JOIN services s ON s.id = r.service_id").fetchall()
+        self.assertEqual(
+            sorted(tuple(r) for r in rows),
+            sorted([("api", f"feat/{self.REQ}", str(wt_api)),
+                    ("web", f"feat/{self.REQ}", str(wt_web))]))
+        conn.close()
+        self.assertIn("api", r.stdout)
+        self.assertIn("web", r.stdout)
+        self.assertIn(f"request dir: {self.ws / self.REQ}", r.stdout)
+
+    def test_start_rejects_unsafe_name_before_fs_touch(self):
+        self.run_mwt(self.init_args())
+        self.assertEqual(self.start(req="safe-one").returncode, 0)
+        r = self.start(req="../evil")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse((self.tmp / "evil").exists())
+        conn = mwt.open_db(self.ws)
+        self.assertIsNone(conn.execute(
+            "SELECT 1 FROM requests WHERE name='../evil'").fetchone())
+        conn.close()
+
+    def test_start_unknown_service_lists_known(self):
+        self.run_mwt(self.init_args())
+        r = self.start(services="api,nope")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("api", r.stderr)
+        self.assertIn("web", r.stderr)
+
+
 class MakeRepoTest(TempRootTestCase):
     def test_repo_has_git_dir_and_commit(self):
         repo = make_repo(self.tmp, "api")
