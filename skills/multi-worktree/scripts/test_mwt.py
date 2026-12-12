@@ -480,6 +480,68 @@ class ArchiveTest(StartTest):
         self.assertEqual(notes.read_text(), "design notes\n")
 
 
+class RestoreStatusTest(StartTest):
+    def archive(self):
+        return self.run_mwt(["archive", self.REQ])
+
+    def test_a_archive_then_restore(self):
+        self.run_mwt(self.init_args())
+        self.assertEqual(self.start().returncode, 0)
+        self.assertEqual(self.archive().returncode, 0)
+        r = self.run_mwt(["restore", self.REQ])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_is_worktree(self.ws / self.REQ / "api")
+        self.assert_is_worktree(self.ws / self.REQ / "web")
+        out = subprocess.run(
+            ["git", "-C", str(self.api), "rev-parse", "--verify",
+             f"feat/{self.REQ}"], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0)
+        conn = mwt.open_db(self.ws)
+        self.assertEqual(conn.execute(
+            "SELECT status FROM requests WHERE name=?", (self.REQ,)
+        ).fetchone()[0], "active")
+        self.assertEqual(conn.execute(
+            "SELECT count(*) FROM relations WHERE removed_at IS NULL"
+        ).fetchone()[0], 2)
+        conn.close()
+
+    def test_b_restore_with_occupied_path(self):
+        self.run_mwt(self.init_args())
+        self.assertEqual(self.start().returncode, 0)
+        self.assertEqual(self.archive().returncode, 0)
+        occupied = self.ws / self.REQ / "api"
+        occupied.mkdir(parents=True)
+        user_file = occupied / "user-file.txt"
+        user_file.write_text("keep me\n")
+        r = self.run_mwt(["restore", self.REQ])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("api", r.stderr)
+        self.assertEqual(user_file.read_text(), "keep me\n")
+        self.assert_is_worktree(self.ws / self.REQ / "web")  # web restored
+
+    def test_c_restore_active_request_fails(self):
+        self.run_mwt(self.init_args())
+        self.assertEqual(self.start().returncode, 0)
+        r = self.run_mwt(["restore", self.REQ])
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_d_status_overview_and_detail(self):
+        self.run_mwt(self.init_args())
+        self.assertEqual(self.start().returncode, 0)
+        r = self.run_mwt(["status"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(self.REQ, r.stdout)
+        self.assertIn("active", r.stdout)
+        r = self.run_mwt(["status", self.REQ])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("api", r.stdout)
+        self.assertIn("dirty: no", r.stdout)
+        wt = self.ws / self.REQ / "api"
+        (wt / "README.md").write_text("modified\n")
+        r = self.run_mwt(["status", self.REQ])
+        self.assertIn("dirty: yes", r.stdout)
+
+
 class MakeRepoTest(TempRootTestCase):
     def test_repo_has_git_dir_and_commit(self):
         repo = make_repo(self.tmp, "api")

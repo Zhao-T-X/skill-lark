@@ -489,6 +489,109 @@ def cmd_archive(args) -> int:
     return 0
 
 
+def cmd_restore(args) -> int:
+    try:
+        root = resolve_root(None)
+    except LookupError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    conn = open_db(root)
+    req_db = conn.execute(
+        "SELECT id, status FROM requests WHERE name=?", (args.req,)).fetchone()
+    if req_db is None:
+        print(f"error: unknown request: {args.req}", file=sys.stderr)
+        conn.close()
+        return 1
+    if req_db["status"] != "archived":
+        print(f"error: request {args.req!r} is not archived "
+              "(nothing to restore)", file=sys.stderr)
+        conn.close()
+        return 1
+    relations = conn.execute(
+        "SELECT r.service_id, r.branch, r.worktree_path, s.name AS svc_name, "
+        "s.path AS repo_path FROM relations r "
+        "JOIN services s ON s.id = r.service_id "
+        "WHERE r.request_id = ?", (req_db["id"],)).fetchall()
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    failures = 0
+    restored = 0
+    for rel in relations:
+        svc = rel["svc_name"]
+        wt = Path(rel["worktree_path"])
+        repo = Path(rel["repo_path"])
+        if wt.exists():
+            print(f"error: {svc}: target path exists, not clobbering: {wt}",
+                  file=sys.stderr)
+            failures += 1
+            continue
+        try:
+            subprocess.run(
+                ["git", "-C", str(repo), "worktree", "add", str(wt),
+                 rel["branch"]],
+                check=True, capture_output=True, text=True)
+        except subprocess.CalledProcessError as e:
+            print(f"error: {svc}: worktree add failed: {e.stderr.strip()}",
+                  file=sys.stderr)
+            failures += 1
+            continue
+        conn.execute(
+            "UPDATE relations SET removed_at = NULL WHERE request_id = ? "
+            "AND service_id = ?", (req_db["id"], rel["service_id"]))
+        restored += 1
+        print(f"restored: {svc}\t{rel['branch']}\t{wt}")
+    if failures == 0:
+        conn.execute(
+            "UPDATE requests SET status='active', archived_at=NULL WHERE id=?",
+            (req_db["id"],))
+    conn.commit()
+    conn.close()
+    if failures:
+        return 1
+    print(f"restored: {args.req} ({restored} service(s) back to active)")
+    return 0
+
+
+def cmd_status(args) -> int:
+    try:
+        root = resolve_root(None)
+    except LookupError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    conn = open_db(root)
+    if args.req:
+        req_db = conn.execute(
+            "SELECT id, name, status, created_at FROM requests WHERE name=?",
+            (args.req,)).fetchone()
+        if req_db is None:
+            print(f"error: unknown request: {args.req}", file=sys.stderr)
+            conn.close()
+            return 1
+        print(f"request: {req_db['name']}\t{req_db['status']}\t"
+              f"created {req_db['created_at']}")
+        for rel in conn.execute(
+                "SELECT r.branch, r.worktree_path, r.removed_at, "
+                "s.name AS svc_name FROM relations r "
+                "JOIN services s ON s.id = r.service_id "
+                "WHERE r.request_id = ?", (req_db["id"],)):
+            wt = Path(rel["worktree_path"])
+            exists = wt.exists()
+            is_dirty = dirty(wt) if exists else False
+            state = "present" if exists else "removed"
+            removed = "" if rel["removed_at"] is None else "\t(dropped)"
+            print(f"{rel['svc_name']}\t{rel['branch']}\t{wt}\t{state}\t"
+                  f"dirty: {'yes' if is_dirty else 'no'}{removed}")
+        conn.close()
+        return 0
+    for row in conn.execute(
+            "SELECT r.name, r.status, r.created_at, "
+            "(SELECT count(*) FROM relations x WHERE x.request_id = r.id) "
+            "AS svc_count FROM requests r ORDER BY r.created_at"):
+        print(f"{row['name']}\t{row['status']}\t"
+              f"services({row['svc_count']})\tcreated {row['created_at']}")
+    conn.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mwt", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -518,8 +621,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true")
     p.set_defaults(func=cmd_archive)
 
-    for name in ("restore", "status"):
-        sub.add_parser(name)
+    p = sub.add_parser("restore")
+    p.add_argument("req")
+    p.set_defaults(func=cmd_restore)
+
+    p = sub.add_parser("status")
+    p.add_argument("req", nargs="?")
+    p.set_defaults(func=cmd_status)
     return parser
 
 
